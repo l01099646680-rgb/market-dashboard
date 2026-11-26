@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ko" data-marketdesk-shell="20261127-2">
+<html lang="ko" data-marketdesk-shell="20261127-3">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -277,6 +277,8 @@
 .data-status{color:var(--muted);font-size:10px;line-height:1.45;padding:4px 0 7px;overflow-wrap:anywhere}
 .data-status.delayed{color:var(--amber)}
 #news>.data-status{grid-column:1/-1}
+.calendar-links{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;break-inside:avoid;column-span:all}
+#calendar>.data-status{column-span:all}
 </style>
 <!-- shell:styles.css:end -->
 <!-- shell:pwa-install.css:start -->
@@ -562,6 +564,7 @@ function fetchParsedFast(target,parse,{preferProxy=false,timeout=6500}={}){
       (async()=>{
         try{
           const r=await fetch(url,{signal:ctrl.signal,credentials:'omit'});
+          if(r.status===429){finish(false,new Error('request rate limited'));return;}
           if(!r.ok) throw new Error('HTTP '+r.status);
           const data=await parse(r);
           if(data===null||data===undefined) throw new Error('invalid data');
@@ -1220,37 +1223,28 @@ function isKrCommonStock(name,code){
   return true;
 }
 function formatKrTradingValue(value){ return `${Math.round(value/100_000_000).toLocaleString('ko-KR')}억`; }
+function parseNaverRankJson(data,market){
+  if(!Array.isArray(data)) return null;
+  const expected=market==='KOSDAQ'?'1':'0';
+  if(data.length&&!data.some(x=>x&&String(x.sosok)===expected&&typeof x.itemcode==='string'&&x.itemname&&x.nowPrice!=null&&x.prevChangeRate!=null))return null;
+  const out=[];
+  for(const x of data){
+    if(!x||String(x.sosok)!==expected||x.type!=='ST')continue;
+    const name=String(x.itemname||''),code=String(x.itemcode||'');
+    const price=krNumber(x.nowPrice),volume=krNumber(x.tradeVolume),tradingValue=krNumber(x.tradeAmount);
+    const rate=String(x.prevChangeRate??'').replace(/[,\s%]/g,'');
+    if(!rate)continue;
+    const ch=Number(rate);
+    if(!isKrCommonStock(name,code)||!Number.isFinite(ch)||price<KR_MIN_PRICE||tradingValue<KR_MIN_TRADING_VALUE)continue;
+    out.push({name,code,price:price.toLocaleString('ko-KR'),priceNumber:price,volume,tradingValue,ch,market});
+  }
+  return out;
+}
 async function fetchNaverRank(pageUrl){
-  const parse=async r=>{
-      const buf=await r.arrayBuffer();
-      let html;
-      try{html=new TextDecoder('utf-8',{fatal:true}).decode(buf);}
-      catch(e){html=new TextDecoder('euc-kr').decode(buf);}
-      // A proxy may return an HTML error page with status 200.
-      const doc=new DOMParser().parseFromString(html,'text/html');
-      const out=[]; let recognized=0;
-      if(!doc.querySelector('table.type_2')) return null;
-      for(const tr of doc.querySelectorAll('table.type_2 tr')){
-        const a=tr.querySelector('a.tltle');
-        if(!a) continue;
-        const tds=tr.querySelectorAll('td');
-        if(tds.length<6) continue;
-        const name=a.textContent.trim();
-        const code=(a.getAttribute('href')||'').match(/code=([0-9A-Z]{6})/i)?.[1]||'';
-        const priceText=tds[2].textContent.trim(), price=krNumber(priceText), volume=krNumber(tds[5].textContent);
-        const ch=parseFloat(tds[4].textContent.replace(/[\s%+]/g,''));
-        const tradingValue=price*volume;
-        if(code&&name&&Number.isFinite(ch)) recognized++;
-        if(!name||isNaN(ch)||!isKrCommonStock(name,code)||price<KR_MIN_PRICE||tradingValue<KR_MIN_TRADING_VALUE) continue;
-        const market=new URL(pageUrl).searchParams.get('sosok')==='1'?'KOSDAQ':'KOSPI';
-        out.push({name,code,price:priceText,priceNumber:price,volume,tradingValue,ch,market});
-      }
-      // A valid ranking can legitimately have no qualifying stocks.
-      const headers=doc.querySelector('table.type_2')?.textContent||'';
-      return recognized||(/종목명/.test(headers)&&/등락률/.test(headers))?out:null;
-  };
-  try{return await fetchParsedFast(pageUrl,parse,{preferProxy:true,timeout:7000});}
-  catch(e){return null;}
+  const market=new URL(pageUrl).searchParams.get('marketType');
+  try{
+    return await fetchParsedFast(pageUrl,async r=>parseNaverRankJson(await r.json(),market),{preferProxy:true,timeout:7000});
+  }catch(e){return null;}
 }
 function renderKRRows(arr){
   return arr.map((s,i)=>{
@@ -1449,12 +1443,15 @@ async function loadKrStockDetail(stock){
 }
 const KR_RANK_CACHE_KEY='krRankFilteredV2';
 const KR_SOURCES_KEY='marketDeskKrSourcesV1';
+function naverRankingUrl(market,side){
+  return 'https://stock.naver.com/api/domestic/market/stock/default?tradeType=KRX&marketType='+market+'&orderType='+(side==='gain'?'up':'down')+'&startIdx=0&pageSize=100';
+}
 const KR_SOURCES=[
-  {id:'kospiRise',side:'gain',market:'KOSPI',url:'https://finance.naver.com/sise/sise_rise.naver?sosok=0'},
-  {id:'kosdaqRise',side:'gain',market:'KOSDAQ',url:'https://finance.naver.com/sise/sise_rise.naver?sosok=1'},
-  {id:'kospiFall',side:'lose',market:'KOSPI',url:'https://finance.naver.com/sise/sise_fall.naver?sosok=0'},
-  {id:'kosdaqFall',side:'lose',market:'KOSDAQ',url:'https://finance.naver.com/sise/sise_fall.naver?sosok=1'}
-];
+  {id:'kospiRise',side:'gain',market:'KOSPI'},
+  {id:'kosdaqRise',side:'gain',market:'KOSDAQ'},
+  {id:'kospiFall',side:'lose',market:'KOSPI'},
+  {id:'kosdaqFall',side:'lose',market:'KOSDAQ'}
+].map(x=>({...x,url:naverRankingUrl(x.market,x.side),link:'https://stock.naver.com/market/stock/kr/stocklist/'+(x.side==='gain'?'upper':'lower')}));
 const _krSources=readTimed(KR_SOURCES_KEY,7*24*HOUR)?.data||{};
 const legacyRanks=readLocalJson(KR_RANK_CACHE_KEY)||{};
 let _krLoading=false,_krRound=0;
@@ -1474,12 +1471,12 @@ function renderKRSides(){
     const arr=mergeKrRows(...rec.map(x=>x.rows)).filter(s=>side==='gain'?s.ch>0:s.ch<0).sort((a,b)=>side==='gain'?b.ch-a.ch:a.ch-b.ch).slice(0,10);
     const el=$(side==='gain'?'kr-gainers':'kr-losers');
     if(rec.length){
-      const note=dataStatus('코스피·코스닥 '+fresh+'/2 갱신 · 최근 '+receivedAt(Math.max(...rec.map(x=>x.at)))+(fresh<rec.length?' · 이전 값 포함':''),fresh<2);
+      const note=dataStatus('코스피·코스닥 '+fresh+'/2 갱신 · 최근 '+receivedAt(Math.max(...rec.map(x=>x.at)))+(fresh<rec.length?' · 이전 값 포함':'')+' · 거래대금 실제값',fresh<2);
       el.innerHTML=note+(arr.length?renderKRRows(arr):'<div class="loading">수신된 시장에 조건을 충족한 종목이 없어요.</div>');
     }else if(Array.isArray(legacyRanks[side])&&legacyRanks[side].length){
       el.innerHTML=dataStatus('이전 저장 순위 · 수신 시각 미상',true)+renderKRRows(legacyRanks[side].slice(0,10));
     }else{
-      el.innerHTML=_krLoading?'<div class="loading">국내 주식 순위 연결 중…</div>':krRankError(specs[0].url);
+      el.innerHTML=_krLoading?'<div class="loading">국내 주식 순위 연결 중…</div>':krRankError(specs[0].link);
     }
   }
 }
@@ -1518,31 +1515,61 @@ const EV_KO=[
 ];
 function evKo(name){ if(!name) return ''; for(const [en,ko] of EV_KO){ if(name.includes(en)) return ko; } return name; }
 const CAL_CACHE_KEY='marketDeskCalendarV1';
+const CAL_ATTEMPT_KEY='marketDeskCalendarAttemptV1';
+// One-time pause after the provider explicitly rate-limited the old build.
+// The provider recommends a five-minute minimum pause and updates once hourly.
+const CAL_PROVIDER_COOLDOWN_UNTIL=Date.parse('2026-11-27T06:15:00+09:00');
 const calSaved=readTimed(CAL_CACHE_KEY,48*HOUR);
-let _calCache=calSaved?.data||null,_calAt=calSaved?.at||0,_calLoading=false,_calLastOK=false;
+let _calCache=calSaved?.data||null,_calAt=calSaved?.at||0,_calLoading=false,_calLastOK=!!calSaved&&!(readLocalJson(CAL_ATTEMPT_KEY)?.failures>0),_calTimer=null;
+function calendarGate(){
+  const q=readLocalJson(CAL_ATTEMPT_KEY)||{};
+  const next=Math.max(CAL_PROVIDER_COOLDOWN_UNTIL,Number.isFinite(q.nextAt)?q.nextAt:0,_calAt?_calAt+HOUR:0);
+  return {next,failures:Number.isInteger(q.failures)?Math.max(0,q.failures):0};
+}
+function scheduleCalendar(){
+  clearTimeout(_calTimer);
+  const wait=Math.max(1000,calendarGate().next-Date.now());
+  _calTimer=setTimeout(loadCalendar,wait);
+}
+function calendarLinks(){
+  return '<div class="calendar-links"><a class="detail-action" href="https://www.forexfactory.com/calendar" target="_blank" rel="noopener">Forex Factory 원본 ↗</a><a class="detail-action" href="https://kr.tradingview.com/economic-calendar/" target="_blank" rel="noopener">TradingView 경제 캘린더 ↗</a></div>';
+}
 function showCalendar(){
+  const next=calendarGate().next;
+  const hint=next>Date.now()?' · 다음 자동 확인 '+receivedAt(next):'';
   if(_calCache&&Date.now()-_calAt<=48*HOUR){
     renderCalendar(_calCache);
-    $('calendar').insertAdjacentHTML('afterbegin',dataStatus((_calLastOK?'수신 ':_calLoading?'이전 일정 · 갱신 중 · 수신 ':'이전 일정 · 연결 지연 · 수신 ')+receivedAt(_calAt),!_calLastOK));
+    $('calendar').insertAdjacentHTML('afterbegin',dataStatus((_calLastOK?'마지막 수신 ':_calLoading?'이전 일정 · 갱신 중 · 수신 ':'이전 일정 · 연결 지연 · 수신 ')+receivedAt(_calAt)+hint,!_calLastOK));
+    if(!_calLastOK)$('calendar').insertAdjacentHTML('beforeend',calendarLinks());
   }else{
-    $('calendar').innerHTML=_calLoading?'<div class="loading">경제 캘린더 연결 중…</div>':delayedPanel('경제 캘린더 연결이 지연되고 있어요.','loadCalendar()','https://www.forexfactory.com/calendar','원본 일정 보기');
+    $('calendar').innerHTML=_calLoading?'<div class="loading">경제 캘린더 연결 중…</div>':dataStatus('공급원 요청 제한 · 자동 재확인 대기'+hint,true)+'<div class="loading">일정이 필요하면 아래 공식 캘린더에서 확인할 수 있어요.</div>'+calendarLinks();
   }
 }
 async function loadCalendar(){
-  if(_calLoading) return;
+  if(_calLoading)return;
+  const gate=calendarGate(),now=Date.now();
+  if(now<gate.next){showCalendar();scheduleCalendar();return;}
   _calLoading=true;_calLastOK=false;showCalendar();
-  const srcs=[
-    'https://cdn-nfs.faireconomy.media/ff_calendar_thisweek.json',
-    'https://nfs.faireconomy.media/ff_calendar_thisweek.json'
-  ];
+  // The export updates only hourly. Make exactly one request through the
+  // configured personal route (or direct), never race public proxies.
+  writeLocalJson(CAL_ATTEMPT_KEY,{nextAt:now+HOUR,failures:gate.failures});
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),6500);
+  const src='https://nfs.faireconomy.media/ff_calendar_thisweek.json',my=getProxyBase();
   try{
-    for(const src of srcs){
-      try{
-        const rows=await fetchJsonFast(src,d=>Array.isArray(d)&&d.length>0&&d.some(e=>e&&e.date&&e.title&&e.country),{preferProxy:true,timeout:5000});
-        _calCache=rows;_calAt=Date.now();_calLastOK=true;writeTimed(CAL_CACHE_KEY,rows,_calAt);break;
-      }catch(e){}
-    }
-  }finally{_calLoading=false;showCalendar();}
+    const r=await fetch(my?my+'/?url='+encodeURIComponent(src):src,{signal:controller.signal,credentials:'omit'});
+    if(!r.ok)throw new Error('calendar HTTP '+r.status);
+    const rows=await r.json();
+    if(!Array.isArray(rows)||!rows.length||!rows.some(e=>e&&e.date&&e.title&&e.country))throw new Error('invalid calendar');
+    _calCache=rows;_calAt=Date.now();_calLastOK=true;
+    writeTimed(CAL_CACHE_KEY,rows,_calAt);
+    writeLocalJson(CAL_ATTEMPT_KEY,{nextAt:_calAt+HOUR,failures:0});
+  }catch(e){
+    const failures=gate.failures+1;
+    const delay=failures===1?10*60*1000:failures===2?30*60*1000:HOUR;
+    writeLocalJson(CAL_ATTEMPT_KEY,{nextAt:Date.now()+delay,failures});
+  }finally{
+    clearTimeout(timer);_calLoading=false;showCalendar();scheduleCalendar();
+  }
 }
 function renderCalendar(src){
   const nowMs=Date.now();
@@ -1560,8 +1587,8 @@ function renderCalendar(src){
   if(!dedup.length){ $('calendar').innerHTML='<div class="loading">예정된 주요 지표가 없어요.</div>'; return; }
   const p=n=>String(n).padStart(2,'0');
   $('calendar').innerHTML=dedup.map(e=>{
-    const dt=new Date(e.ts);
-    const when=`${p(dt.getMonth()+1)}/${p(dt.getDate())} ${p(dt.getHours())}:${p(dt.getMinutes())}`;
+    const dt=new Date(e.ts+9*HOUR); // KST even when the visitor runs a different timezone.
+    const when=`${p(dt.getUTCMonth()+1)}/${p(dt.getUTCDate())} ${p(dt.getUTCHours())}:${p(dt.getUTCMinutes())}`;
     const has=v=>v!=null&&v!=='';
     const past=e.ts<=nowMs;
     const released=past&&has(e.actual);
@@ -1652,7 +1679,6 @@ setTimeout(loadCalendar,300);
 setTimeout(loadNews,550);
 setTimeout(()=>{
   if(!_metricCache['^IXIC']&&!_metricsLoading)loadMetrics();
-  if(!_calCache&&!_calLoading)loadCalendar();
   if(!_allNews.length&&!_newsLoading)loadNews();
   if(!Object.keys(_krSources).length&&!_krLoading)loadKRStocks();
 },30000);
@@ -1662,7 +1688,7 @@ setInterval(loadAll,     60000);   // 코인·공포탐욕: 1분
 setInterval(loadMetrics, 120000);  // 지수·환율·원자재·크립토지표: 2분
 setInterval(loadKRStocks,180000);  // 국내주식: 3분
 setInterval(loadNews,    180000);  // 뉴스: 3분
-setInterval(loadCalendar,600000);  // 경제 캘린더: 10분 (발표값 갱신)
+// 경제 캘린더는 공급원 권장 주기에 맞춰 loadCalendar 내부에서 재예약.
 </script>
 <!-- shell:app.js:end -->
 <dialog id="pwa-help" aria-labelledby="pwa-help-title" aria-describedby="pwa-help-text">
