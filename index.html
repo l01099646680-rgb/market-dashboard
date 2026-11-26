@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ko" data-marketdesk-shell="20261127-1">
+<html lang="ko" data-marketdesk-shell="20261127-2">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -272,6 +272,11 @@
     #calendar{columns:1}.cal-row{align-items:flex-start;flex-wrap:wrap}.cal-event{flex-basis:55%}.cal-vals{margin-left:auto}.brand h1{font-size:18px}.clock .time{font-size:17px}
     .vol-row{grid-template-columns:26px 1fr 68px 60px;gap:7px}.vol-row .vol-metric:nth-child(4),.vol-row .vol-metric:nth-child(5){display:none}.stock-drawer{padding:20px 16px}.detail-title{font-size:23px}.detail-meta{grid-template-columns:1fr}
   }
+
+/* Data freshness is shown compactly without changing the dashboard layout. */
+.data-status{color:var(--muted);font-size:10px;line-height:1.45;padding:4px 0 7px;overflow-wrap:anywhere}
+.data-status.delayed{color:var(--amber)}
+#news>.data-status{grid-column:1/-1}
 </style>
 <!-- shell:styles.css:end -->
 <!-- shell:pwa-install.css:start -->
@@ -537,28 +542,67 @@ function writeSaved(name,value){
     }
   }catch(e){}
 }
-async function fetchJsonFast(url, accept=d=>d!=null){
-  const candidates=[url,...PROXIES().map(p=>p(url))];
-  const jobs=candidates.map(async candidate=>{
-    const r=await fetchT(candidate,6500);
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    const d=await r.json();
-    if(!accept(d)) throw new Error('invalid data');
-    return d;
+// Start the next permitted route only if the first is slow; abort the rest
+// as soon as a response has been parsed and validated. One deadline covers
+// headers AND the response body, not one timeout per proxy.
+function fetchParsedFast(target,parse,{preferProxy=false,timeout=6500}={}){
+  const proxies=PROXIES().map(p=>p(target));
+  const routes=[...new Set(preferProxy?[...proxies,target]:[target,...proxies])];
+  const ctrl=new AbortController();
+  return new Promise((resolve,reject)=>{
+    let next=0,active=0,done=false,hedge=null,deadline=null;
+    function finish(ok,value){
+      if(done) return;
+      done=true; clearTimeout(hedge); clearTimeout(deadline); ctrl.abort();
+      if(ok) resolve(value); else reject(value);
+    }
+    function launch(){
+      if(done||next>=routes.length) return;
+      const url=routes[next++]; active++;
+      (async()=>{
+        try{
+          const r=await fetch(url,{signal:ctrl.signal,credentials:'omit'});
+          if(!r.ok) throw new Error('HTTP '+r.status);
+          const data=await parse(r);
+          if(data===null||data===undefined) throw new Error('invalid data');
+          finish(true,data);
+        }catch(e){
+          active--;
+          if(done) return;
+          if(active===0){
+            clearTimeout(hedge); hedge=null;
+            if(next<routes.length) launch(); else finish(false,new Error('all routes failed'));
+          }
+        }
+      })();
+      if(next<routes.length){
+        clearTimeout(hedge);
+        hedge=setTimeout(launch,preferProxy?850:650);
+      }
+    }
+    deadline=setTimeout(()=>finish(false,new Error('request deadline')),timeout);
+    launch();
   });
-  if(typeof Promise.any==='function') return Promise.any(jobs);
-  for(const job of jobs){ try{return await job;}catch(e){} }
-  throw new Error('all requests failed');
 }
-async function fetchProxyFast(target,ms=7000){
-  const jobs=PROXIES().map(async p=>{
-    const r=await fetchT(p(target),ms);
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    return r;
-  });
-  if(typeof Promise.any==='function') return Promise.any(jobs);
-  for(const job of jobs){ try{return await job;}catch(e){} }
-  throw new Error('all proxies failed');
+function fetchJsonFast(url,accept=d=>d!=null,opts={}){
+  return fetchParsedFast(url,async r=>{
+    const d=await r.json(); return accept(d)?d:null;
+  },opts);
+}
+const HOUR=3600000;
+function readTimed(key,maxAge){
+  const record=readLocalJson(key);
+  return record&&Number.isFinite(record.at)&&Date.now()-record.at<=maxAge&&record.data!=null?record:null;
+}
+function writeTimed(key,data,at=Date.now()){ writeLocalJson(key,{at,data}); }
+function dataStatus(message,warning=false){
+  return '<div class="data-status'+(warning?' delayed':'')+'">'+escHtml(message)+'</div>';
+}
+function receivedAt(at){
+  return at?new Date(at).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false,timeZone:'Asia/Seoul'}):'시간 미상';
+}
+function delayedPanel(message,handler,link='',label='원본에서 보기'){
+  return '<div class="err">'+escHtml(message)+'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button class="refresh" onclick="'+handler+'">다시 시도</button>'+(link?'<a class="detail-action" href="'+escAttr(link)+'" target="_blank" rel="noopener">'+escHtml(label)+' ↗</a>':'')+'</div></div>';
 }
 /* ---------- 프록시 목록 (내 전용 프록시를 최우선) ---------- */
 function getProxyBase(){ return readSaved('proxyBase').replace(/\/+$/,''); }
@@ -592,7 +636,7 @@ async function loadCrypto(){
         </div>
       </a>`;
     }).join('');
-  }catch(e){ $('crypto').innerHTML='<div class="err">코인 데이터를 불러오지 못했어요. 잠시 후 새로고침.</div>'; }
+  }catch(e){ if(!_tickerCrypto.length) $('crypto').innerHTML='<div class="err">코인 데이터를 불러오지 못했어요. 잠시 후 새로고침.</div>'; else if(!$('crypto').querySelector('.data-status')) $('crypto').insertAdjacentHTML('afterbegin',dataStatus('연결 지연 · 이전 코인 시세',true)); }
 }
 
 /* ---------- 코인 급등락: 시총 상위 250 + 실거래 가능성 필터 ---------- */
@@ -668,7 +712,7 @@ function fngKo(label){
 }
 async function loadFng(){
   try{
-    const r=await fetch('https://api.alternative.me/fng/'); const d=await r.json();
+    const d=await fetchJsonFast('https://api.alternative.me/fng/',d=>Number.isFinite(Number(d?.data?.[0]?.value))&&!!d?.data?.[0]?.value_classification);
     const v=parseInt(d.data[0].value), label=d.data[0].value_classification;
     const col=fngColor(v);
     // 반원 게이지: 0~100을 180도에 매핑
@@ -756,64 +800,45 @@ const KR_LEADERS=[
   {sym:'105560.KS', code:'105560', name:'KB금융'},
 ];
 let _usdkrw=null;
+function yahooQuote(price,previous,percent){
+  if(!Number.isFinite(price)||price<=0) return null;
+  const ch=Number.isFinite(previous)&&previous>0?(price-previous)/previous*100:(Number.isFinite(percent)?percent:null);
+  return Number.isFinite(ch)?{price,ch}:null;
+}
 async function fetchYahoo(sym){
   const target=`https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}`;
-  const candidates=[...PROXIES().map(p=>p(target)),target];
-  for(const url of candidates){
-    try{
-      const r=await fetchT(url,7000);
-      if(!r.ok) continue;
-      const d=await r.json();
-      const m=d.chart.result[0].meta;
-      const price=m.regularMarketPrice;
-      const prev=m.chartPreviousClose||m.previousClose;
-      const ch=((price-prev)/prev)*100;
-      return {price,ch};
-    }catch(e){}
-  }
-  return null;
+  try{
+    return await fetchParsedFast(target,async r=>{
+      const d=await r.json(),m=d?.chart?.result?.[0]?.meta;
+      return m?yahooQuote(m.regularMarketPrice,m.chartPreviousClose||m.previousClose):null;
+    },{preferProxy:true,timeout:4500});
+  }catch(e){return null;}
 }
-// Yahoo 제한(요청당 최대 20종목)에 맞춰 작은 묶음으로 조회
+function parseSpark(d){
+  const map={};
+  const res=d?.spark?.result;
+  if(Array.isArray(res)){
+    for(const it of res){
+      const m=it?.response?.[0]?.meta;
+      const q=m&&yahooQuote(m.regularMarketPrice,m.chartPreviousClose||m.previousClose);
+      if(q&&it.symbol) map[it.symbol]=q;
+    }
+  }else{
+    for(const [key,it] of Object.entries(d||{})){
+      if(!it||!Array.isArray(it.close)) continue;
+      const price=[...it.close].reverse().find(Number.isFinite)??it.fulldayPrice;
+      const q=yahooQuote(price,it.chartPreviousClose||it.previousClose,it.fulldayChangePercent);
+      if(q) map[it.symbol||key]=q;
+    }
+  }
+  return Object.keys(map).length?map:null;
+}
 async function fetchSparkChunk(symbols){
   const q=symbols.map(encodeURIComponent).join(',');
   const target=`https://query2.finance.yahoo.com/v8/finance/spark?symbols=${q}&range=1d&interval=1d`;
-  const candidates=[...PROXIES().map(p=>p(target)),target];
-  for(const url of candidates){
-    try{
-      const r=await fetchT(url,8500);
-      if(!r.ok) continue;
-      const d=await r.json();
-      const map={};
-      const res=d.spark&&d.spark.result;
-      if(Array.isArray(res)){
-        res.forEach(it=>{
-          const m=it.response&&it.response[0]&&it.response[0].meta;
-          if(m && typeof m.regularMarketPrice==='number'){
-            const prev=m.chartPreviousClose||m.previousClose;
-            map[it.symbol]={price:m.regularMarketPrice,ch:prev?((m.regularMarketPrice-prev)/prev)*100:0};
-          }
-        });
-      }else{
-        // 현재 Yahoo Spark 응답: 심볼을 키로 쓰는 객체 형태
-        for(const [key,it] of Object.entries(d||{})){
-          if(!it||!Array.isArray(it.close)) continue;
-          const price=[...it.close].reverse().find(v=>typeof v==='number');
-          const prev=it.chartPreviousClose||it.previousClose;
-          if(typeof price==='number'&&prev) map[it.symbol||key]={price,ch:((price-prev)/prev)*100};
-        }
-      }
-      if(Object.keys(map).length) return map;
-    }catch(e){}
-  }
-  return null;
-}
-async function fetchSpark(symbols){
-  const unique=[...new Set(symbols)].filter(Boolean);
-  const chunks=[];
-  for(let i=0;i<unique.length;i+=20) chunks.push(unique.slice(i,i+20));
-  const maps=await mapPool(chunks,chunk=>fetchSparkChunk(chunk),2);
-  const merged=Object.assign({},...maps.filter(Boolean));
-  return Object.keys(merged).length?merged:null;
+  try{
+    return await fetchParsedFast(target,async r=>parseSpark(await r.json()),{preferProxy:true,timeout:7000});
+  }catch(e){return null;}
 }
 function fmtMetricVal(item, price){
   if(item.pct) return price.toFixed(2)+'%';
@@ -839,8 +864,39 @@ async function mapPool(items, worker, poolSize){
   await Promise.all(Array.from({length:Math.min(poolSize,items.length)}, run));
   return out;
 }
+const MARKET_CACHE_KEY='marketDeskQuotesV1';
+const cachedQuotes=readTimed(MARKET_CACHE_KEY,7*24*HOUR);
 const _metricCache={};
-let _metricsLoading=false;
+for(const [sym,q] of Object.entries(cachedQuotes?.data||{})){
+  if(q&&Number.isFinite(q.price)&&Number.isFinite(q.ch)&&q.price>0&&Number.isFinite(q.at)&&Date.now()-q.at<7*24*HOUR)
+    _metricCache[sym]=q;
+}
+let _metricsLoading=false,_metricRoundStart=0;
+function metricStatus(symbols){
+  const quotes=symbols.map(sym=>_metricCache[sym]).filter(Boolean);
+  const fresh=quotes.filter(q=>_metricRoundStart&&q.at>=_metricRoundStart).length;
+  const newest=quotes.length?Math.max(...quotes.map(q=>q.at)):0;
+  const count=quotes.length;
+  if(fresh===symbols.length) return dataStatus('수신 '+receivedAt(newest));
+  if(count){
+    const state=_metricsLoading?'갱신 중':'일부 연결 지연';
+    return dataStatus(state+' · 이번 수신 '+fresh+'/'+symbols.length+' · 최근 '+receivedAt(newest)+(count>fresh?' · 이전 값 포함':''),true);
+  }
+  return _metricsLoading?dataStatus('데이터 요청 중…'):dataStatus('연결 지연 · 다시 시도',true);
+}
+function mergeQuotes(map){
+  if(!map) return false;
+  const now=Date.now();
+  const allowed=new Set([...METRICS,...US_LARGE_CAPS,...KR_LEADERS].map(m=>m.sym));
+  let n=0;
+  for(const [sym,q] of Object.entries(map)){
+    if(allowed.has(sym)&&q&&Number.isFinite(q.price)&&Number.isFinite(q.ch)){
+      _metricCache[sym]={...q,at:now}; n++;
+    }
+  }
+  if(n){writeTimed(MARKET_CACHE_KEY,_metricCache,now);return true;}
+  return false;
+}
 function leaderRows(list, cur){
   return list.map(it=>{
     const market=cur==='₩'?'KR':'US';
@@ -853,70 +909,82 @@ function leaderRows(list, cur){
     </button>`;
   }).join('');
 }
+function renderMarketMetrics(){
+  for(const grp of ['index','fx','comm']){
+    const list=METRICS.filter(m=>m.grp===grp);
+    const rows=list.map(m=>{
+      const d=_metricCache[m.sym];
+      if(m.sym==='KRW=X'&&d) _usdkrw=d.price;
+      return d?metricRow(m.name,fmtMetricVal(m,d.price),d.ch,m.note,'',m.tv):metricRow(m.name,'—',NaN,m.note,'',m.tv);
+    }).join('');
+    $('grp-'+grp).innerHTML=metricStatus(list.map(m=>m.sym))+rows;
+  }
+  $('us-leaders').innerHTML=metricStatus(US_LEADERS.map(m=>m.sym))+leaderRows(US_LEADERS,'$');
+  $('kr-leaders').innerHTML=metricStatus(KR_LEADERS.map(m=>m.sym))+leaderRows(KR_LEADERS,'₩');
+  renderUSMoversFromMetricCache();
+  updateTicker();
+  renderCryptoMetrics();
+}
 async function loadMetrics(){
   if(_metricsLoading) return;
-  _metricsLoading=true;
+  _metricsLoading=true; _metricRoundStart=Date.now();
+  renderMarketMetrics();
   try{
-    const ALL=[...new Map([...US_LARGE_CAPS,...KR_LEADERS,...METRICS].map(m=>[m.sym,m])).values()];
-    const CORE=[...new Map([...METRICS,...US_LEADERS,...KR_LEADERS].map(m=>[m.sym,m])).values()];
-    // 1차: 전체 55개를 Yahoo 제한에 맞춘 3개 묶음으로 조회
-    const map=await fetchSpark(ALL.map(m=>m.sym));
-    if(map){ for(const m of ALL){ if(map[m.sym]) _metricCache[m.sym]=map[m.sym]; } }
-    // 2차: 묶음에서 빠진 핵심 지표·대장주만 제한적으로 보완
-    const missing=CORE.filter(m=>!_metricCache[m.sym]).slice(0,20);
-    if(missing.length){
-      await mapPool(missing, async m=>{
-        const data=await fetchYahoo(m.sym);
-        if(data) _metricCache[m.sym]=data;
-      }, 3);
-    }
-    const groups={index:'',fx:'',comm:''};
-    METRICS.forEach(m=>{
-      const data=_metricCache[m.sym];
-      if(m.sym==='KRW=X' && data) _usdkrw=data.price;
-      if(!data){ groups[m.grp]+=metricRow(m.name,'—',NaN,m.note,'',m.tv); return; }
-      groups[m.grp]+=metricRow(m.name, fmtMetricVal(m, data.price), data.ch, m.note, '', m.tv);
-    });
-    $('grp-index').innerHTML=groups.index;
-    $('grp-fx').innerHTML=groups.fx;
-    $('grp-comm').innerHTML=groups.comm;
-    $('us-leaders').innerHTML=leaderRows(US_LEADERS,'$');
-    $('kr-leaders').innerHTML=leaderRows(KR_LEADERS,'₩');
-    renderUSMoversFromMetricCache();
-    updateTicker();
-    loadCryptoMetrics();
+    // Independent groups; never wait for the slowest group before rendering.
+    const groups=[
+      METRICS.map(m=>m.sym),
+      US_LARGE_CAPS.slice(0,20).map(m=>m.sym),
+      [...KR_LEADERS.map(m=>m.sym),...US_LARGE_CAPS.slice(20).map(m=>m.sym)]
+    ];
+    await Promise.all(groups.map(async symbols=>{
+      const map=await fetchSparkChunk(symbols);
+      if(mergeQuotes(map)) renderMarketMetrics();
+    }));
+    // Only one bounded fallback batch for missing core quotes: no serial
+    // 20-symbol waterfall when the data provider/proxy is unavailable.
+    const core=[...METRICS,...US_LEADERS,...KR_LEADERS];
+    const missing=core.filter(m=>!_metricCache[m.sym]||_metricCache[m.sym].at<_metricRoundStart).slice(0,6);
+    await Promise.all(missing.map(async m=>{
+      const data=await fetchYahoo(m.sym);
+      if(data&&mergeQuotes({[m.sym]:data})) renderMarketMetrics();
+    }));
   }finally{
     _metricsLoading=false;
+    renderMarketMetrics();
   }
 }
-async function getBtcUsd(){
-  try{ const d=await (await fetch('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd')).json(); return d.bitcoin.usd; }catch(e){ return null; }
-}
-async function getUpbitBtc(){
-  const u='https://api.upbit.com/v1/ticker?markets=KRW-BTC';
-  try{ const r=await fetchT(u,7000); if(r.ok){ const d=await r.json(); return d[0].trade_price; } }catch(e){}
-  for(const p of PROXIES()){
-    try{ const r=await fetchT(p(u),8000); if(r.ok){ const d=await r.json(); return d[0].trade_price; } }catch(e){}
+const CRYPTO_METRIC_KEY='marketDeskCryptoMetricsV1';
+const cmSaved=readTimed(CRYPTO_METRIC_KEY,24*HOUR);
+let _cryptoData=Object.fromEntries(Object.entries(cmSaved?.data||{}).filter(([,q])=>q&&Number.isFinite(q.value)&&Number.isFinite(q.at)&&Date.now()-q.at<=24*HOUR)), _cryptoMetricsLoading=false;
+function rememberCryptoMetric(key,value){
+  if(Number.isFinite(value)&&value>0){
+    _cryptoData[key]={value,at:Date.now()}; writeTimed(CRYPTO_METRIC_KEY,_cryptoData);
+    renderCryptoMetrics();
   }
-  return null;
+}
+function renderCryptoMetrics(){
+  const dom=_cryptoData.dom, btc=_cryptoData.btc, upbit=_cryptoData.upbit, fx=_metricCache['KRW=X'];
+  let html='';
+  const all=[dom,btc,upbit,fx].filter(Boolean), oldest=all.length?Math.min(...all.map(q=>q.at)):0;
+  const stale=oldest&&Date.now()-oldest>3*60*1000;
+  if(oldest) html+=dataStatus((stale?'이전 수신값 포함 · ':'수신 ')+receivedAt(oldest),!!stale);
+  else html+=dataStatus(_cryptoMetricsLoading?'데이터 요청 중…':'연결 지연',!_cryptoMetricsLoading);
+  html+=metricRow('BTC 도미넌스',dom?dom.value.toFixed(1)+'%':'—',NaN,'','','CRYPTOCAP:BTC.D');
+  if(upbit&&btc&&fx&&fx.price){
+    const kp=(upbit.value/(btc.value*fx.price)-1)*100;
+    html+=metricRow('김치프리미엄',`${kp>=0?'+':''}${kp.toFixed(2)}%`,NaN,kp<0?'역프':'',kp>=0?'up':'down');
+  }else html+=metricRow('김치프리미엄','—',NaN);
+  $('grp-crypto').innerHTML=html;
 }
 async function loadCryptoMetrics(){
-  let html='';
-  // BTC 도미넌스
-  try{
-    const g=await (await fetch('https://api.coingecko.com/api/v3/global')).json();
-    const dom=g.data.market_cap_percentage.btc;
-    html+=metricRow('BTC 도미넌스', dom.toFixed(1)+'%', NaN, '', '', 'CRYPTOCAP:BTC.D');
-  }catch(e){ html+=metricRow('BTC 도미넌스','—',NaN,'','','CRYPTOCAP:BTC.D'); }
-  // 김치프리미엄
-  try{
-    const [upbit, btc]=await Promise.all([getUpbitBtc(), getBtcUsd()]);
-    if(upbit && btc && _usdkrw){
-      const kp=(upbit/(btc*_usdkrw)-1)*100;
-      html+=metricRow('김치프리미엄', `${kp>=0?'+':''}${kp.toFixed(2)}%`, NaN, kp<0?'역프':'', kp>=0?'up':'down');
-    } else { html+=metricRow('김치프리미엄','—',NaN); }
-  }catch(e){ html+=metricRow('김치프리미엄','—',NaN); }
-  $('grp-crypto').innerHTML=html;
+  if(_cryptoMetricsLoading) return;
+  _cryptoMetricsLoading=true;renderCryptoMetrics();
+  await Promise.allSettled([
+    fetchJsonFast('https://api.coingecko.com/api/v3/global',d=>Number.isFinite(d?.data?.market_cap_percentage?.btc)).then(d=>rememberCryptoMetric('dom',d.data.market_cap_percentage.btc)),
+    fetchJsonFast('https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd',d=>Number.isFinite(d?.bitcoin?.usd)).then(d=>rememberCryptoMetric('btc',d.bitcoin.usd)),
+    fetchJsonFast('https://api.upbit.com/v1/ticker?markets=KRW-BTC',d=>Number.isFinite(d?.[0]?.trade_price)).then(d=>rememberCryptoMetric('upbit',d[0].trade_price))
+  ]);
+  _cryptoMetricsLoading=false;renderCryptoMetrics();
 }
 
 /* ---------- 거시경제 뉴스 (RSS via proxy) ---------- */
@@ -941,35 +1009,49 @@ function relTime(d){
 }
 async function fetchFeed(feed){
   try{
-      const r=await fetchProxyFast(feed.url,7000);
-      const text=await r.text();
-      const xml=new DOMParser().parseFromString(text,'text/xml');
+    return await fetchParsedFast(feed.url,async r=>{
+      const xml=new DOMParser().parseFromString(await r.text(),'text/xml');
       const items=[...xml.querySelectorAll('item')].slice(0,30);
-      if(!items.length) return [];
-      return items.map(it=>{
-        const t=(it.querySelector('title')?.textContent||'').trim();
+      if(!items.length) return null;
+      const results=items.map(it=>{
+        const title=(it.querySelector('title')?.textContent||'').trim();
         const link=(it.querySelector('link')?.textContent||'').trim();
-        const pd=it.querySelector('pubDate')?.textContent;
-        return {title:t, link, date:pd?new Date(pd):new Date(), cat:feed.cat, src:feed.src, tag:feed.tag};
-      }).filter(x=>x.title&&x.link);
-    }catch(e){}
-  return [];
+        const date=new Date(it.querySelector('pubDate')?.textContent||0);
+        return {title,link,date,cat:feed.cat,src:feed.src,tag:feed.tag};
+      }).filter(n=>n.title&&/^https?:\/\//i.test(n.link)&&!isNaN(n.date.getTime()));
+      return results.length?results:null;
+    },{preferProxy:true,timeout:6500});
+  }catch(e){return null;}
 }
-let _allNews=[], _newsFilter='전체', _newsLimit=15;
+const NEWS_CACHE_KEY='marketDeskNewsFeedsV1';
+const savedFeeds=readTimed(NEWS_CACHE_KEY,48*HOUR);
+const _feedCache=savedFeeds?.data||{};
+let _allNews=[], _newsFilter='전체', _newsLimit=15,_newsLoading=false,_newsRound=0;
+function collectNews(){
+  const seen=new Set();
+  _allNews=NEWS_FEEDS.flatMap(f=>{
+    const record=_feedCache[f.url];
+    if(!record||Date.now()-record.at>48*HOUR||!Array.isArray(record.items)) return [];
+    return record.items.map(n=>({...n,date:new Date(n.date)}));
+  }).filter(n=>{
+    const k=String(n.title||'').replace(/\s+/g,'');
+    if(!k||seen.has(k)||hasAny(n.title,JUNK)||!Number.isFinite(n.date.getTime())) return false;
+    seen.add(k);return true;
+  }).sort((a,b)=>b.date-a.date);
+}
 async function loadNews(){
+  if(_newsLoading) return;
+  _newsLoading=true;_newsRound=Date.now();collectNews();renderNewsList();
   try{
-    let all=(await mapPool(NEWS_FEEDS, fetchFeed, 2)).flat();
-    if(!all.length){ if(!_allNews.length) $('news').innerHTML='<div class="err">뉴스를 불러오지 못했어요. 잠시 후 새로고침.</div>'; return; }
-    // 중복 제거
-    const seen=new Set();
-    all=all.filter(n=>{ const k=n.title.replace(/\s+/g,''); if(!k||seen.has(k))return false; seen.add(k); return true; });
-    // 쓸데없는 기사 제거
-    all=all.filter(n=>!hasAny(n.title, JUNK));
-    // 최신순 정렬 (48시간 제한 제거 → 지나간 뉴스도 보존)
-    all.sort((a,b)=>b.date-a.date);
-    _allNews=all;
-    renderNewsList();
-  }catch(e){ if(!_allNews.length) $('news').innerHTML='<div class="err">뉴스 불러오기 실패</div>'; }
+    await Promise.all(NEWS_FEEDS.map(async feed=>{
+      const items=await fetchFeed(feed);
+      if(!items) return;
+      _feedCache[feed.url]={at:Date.now(),items};
+      writeTimed(NEWS_CACHE_KEY,_feedCache);collectNews();renderNewsList();
+    }));
+  }finally{
+    _newsLoading=false;collectNews();renderNewsList();
+  }
 }
 function setNewsFilter(cat){
   _newsFilter=cat; _newsLimit=15;
@@ -979,12 +1061,20 @@ function setNewsFilter(cat){
 function moreNews(){ _newsLimit+=15; renderNewsList(); }
 function renderNewsList(){
   const filtered = _newsFilter==='전체' ? _allNews : _allNews.filter(n=>n.cat===_newsFilter);
-  if(!filtered.length){ $('news').innerHTML='<div class="loading">해당 카테고리 뉴스가 없어요.</div>'; return; }
-  let html=filtered.slice(0,_newsLimit).map(n=>{
+  const relevant=NEWS_FEEDS.filter(f=>_newsFilter==='전체'||f.cat===_newsFilter);
+  const received=relevant.map(f=>_feedCache[f.url]).filter(r=>r&&Date.now()-r.at<=48*HOUR);
+  const fresh=received.filter(r=>r.at>=_newsRound).length;
+  const last=received.length?Math.max(...received.map(r=>r.at)):0;
+  const note=last?dataStatus('뉴스 '+fresh+'/'+relevant.length+'개 소스 갱신 · 최근 '+receivedAt(last)+(fresh<received.length?' · 이전 기사 포함':''),fresh<relevant.length):'';
+  if(!filtered.length){
+    $('news').innerHTML=note+(_newsLoading?'<div class="loading">뉴스 연결 중…</div>':received.length?'<div class="loading">해당 카테고리 뉴스가 없어요.</div>':delayedPanel('뉴스 연결이 지연되고 있어요.','loadNews()','https://news.google.com/?hl=ko&gl=KR&ceid=KR:ko','뉴스 보기'));
+    return;
+  }
+  let html=note+filtered.slice(0,_newsLimit).map(n=>{
     const hot=hasAny(n.title, HOT);
-    return `<a class="news-item${hot?' hot':''}" href="${n.link}" target="_blank" rel="noopener">
+    return `<a class="news-item${hot?' hot':''}" href="${escAttr(n.link)}" target="_blank" rel="noopener">
       <span class="news-src" style="background:${n.tag}">${n.cat}</span>
-      <span class="news-title">${n.title}<small style="color:var(--muted);font-weight:400;margin-left:6px;">${n.src}</small></span>
+      <span class="news-title">${escHtml(n.title)}<small style="color:var(--muted);font-weight:400;margin-left:6px;">${escHtml(n.src)}</small></span>
       <span class="news-time">${relTime(n.date)}</span>
     </a>`;
   }).join('');
@@ -1093,15 +1183,17 @@ function renderUSMoversFromMetricCache(){
     const q=_metricCache[c.sym];
     return q?{symbol:c.symbol,name:c.name,price:q.price,changePercentage:q.ch}:null;
   }).filter(Boolean);
+  const status=metricStatus(US_LARGE_CAPS.map(c=>c.sym));
   if(quotes.length<15){
     const cached=readLocalJson(US_MOVER_CACHE_KEY);
-    if(cached?.gainers?.length&&cached?.losers?.length){
-      $('us-gainers').innerHTML=renderFmpRows(cached.gainers);
-      $('us-losers').innerHTML=renderFmpRows(cached.losers);
+    if(cached?.gainers?.length&&cached?.losers?.length&&(!cached.savedAt||Date.now()-cached.savedAt<7*24*HOUR)){
+      const note=dataStatus('이전 순위 · 수신 '+receivedAt(cached.savedAt),true);
+      $('us-gainers').innerHTML=note+renderFmpRows(cached.gainers);
+      $('us-losers').innerHTML=note+renderFmpRows(cached.losers);
     }else{
-      const msg='<div class="err">미국 대형주 시세 연결이 지연되고 있어요.<br><button class="refresh" onclick="loadMetrics()" style="margin-top:8px">다시 시도</button></div>';
-      $('us-gainers').innerHTML=msg;
-      $('us-losers').innerHTML=msg;
+      const msg=_metricsLoading?'<div class="loading">미국 대형주 시세 수신 중…</div>':delayedPanel('미국 대형주 시세 연결 지연','loadMetrics()');
+      $('us-gainers').innerHTML=status+msg;
+      $('us-losers').innerHTML=status+msg;
     }
     return;
   }
@@ -1109,9 +1201,10 @@ function renderUSMoversFromMetricCache(){
   const lose=[...quotes].filter(q=>usPct(q)<0).sort((a,b)=>usPct(a)-usPct(b)).slice(0,10);
   const g=gain.map(q=>({...q,changesPercentage:usPct(q)}));
   const l=lose.map(q=>({...q,changesPercentage:usPct(q)}));
-  $('us-gainers').innerHTML=g.length?renderFmpRows(g):'<div class="loading">상승한 대형주가 없어요.</div>';
-  $('us-losers').innerHTML=l.length?renderFmpRows(l):'<div class="loading">하락한 대형주가 없어요.</div>';
-  writeLocalJson(US_MOVER_CACHE_KEY,{gainers:g,losers:l,savedAt:Date.now()});
+  $('us-gainers').innerHTML=status+(g.length?renderFmpRows(g):'<div class="loading">수신된 종목 중 상승한 대형주가 없어요.</div>');
+  $('us-losers').innerHTML=status+(l.length?renderFmpRows(l):'<div class="loading">수신된 종목 중 하락한 대형주가 없어요.</div>');
+  if(quotes.length===US_LARGE_CAPS.length&&US_LARGE_CAPS.every(c=>_metricCache[c.sym]?.at>=_metricRoundStart))
+    writeLocalJson(US_MOVER_CACHE_KEY,{gainers:g,losers:l,savedAt:Date.now()});
 }
 
 /* ---------- 국내주식 급등락: 보통주 + 거래대금 필터 ---------- */
@@ -1130,9 +1223,13 @@ function formatKrTradingValue(value){ return `${Math.round(value/100_000_000).to
 async function fetchNaverRank(pageUrl){
   const parse=async r=>{
       const buf=await r.arrayBuffer();
-      const html=new TextDecoder('euc-kr').decode(buf); // 네이버는 EUC-KR 인코딩
+      let html;
+      try{html=new TextDecoder('utf-8',{fatal:true}).decode(buf);}
+      catch(e){html=new TextDecoder('euc-kr').decode(buf);}
+      // A proxy may return an HTML error page with status 200.
       const doc=new DOMParser().parseFromString(html,'text/html');
-      const out=[];
+      const out=[]; let recognized=0;
+      if(!doc.querySelector('table.type_2')) return null;
       for(const tr of doc.querySelectorAll('table.type_2 tr')){
         const a=tr.querySelector('a.tltle');
         if(!a) continue;
@@ -1143,21 +1240,17 @@ async function fetchNaverRank(pageUrl){
         const priceText=tds[2].textContent.trim(), price=krNumber(priceText), volume=krNumber(tds[5].textContent);
         const ch=parseFloat(tds[4].textContent.replace(/[\s%+]/g,''));
         const tradingValue=price*volume;
+        if(code&&name&&Number.isFinite(ch)) recognized++;
         if(!name||isNaN(ch)||!isKrCommonStock(name,code)||price<KR_MIN_PRICE||tradingValue<KR_MIN_TRADING_VALUE) continue;
         const market=new URL(pageUrl).searchParams.get('sosok')==='1'?'KOSDAQ':'KOSPI';
         out.push({name,code,price:priceText,priceNumber:price,volume,tradingValue,ch,market});
       }
-      return out;
+      // A valid ranking can legitimately have no qualifying stocks.
+      const headers=doc.querySelector('table.type_2')?.textContent||'';
+      return recognized||(/종목명/.test(headers)&&/등락률/.test(headers))?out:null;
   };
-  const candidates=[...PROXIES().map(p=>p(pageUrl)),pageUrl];
-  for(const url of candidates){
-    try{
-      const r=await fetchT(url,7000);
-      if(!r.ok) continue;
-      return await parse(r);
-    }catch(e){}
-  }
-  return null;
+  try{return await fetchParsedFast(pageUrl,parse,{preferProxy:true,timeout:7000});}
+  catch(e){return null;}
 }
 function renderKRRows(arr){
   return arr.map((s,i)=>{
@@ -1224,22 +1317,25 @@ function detailNewsHtml(news){
 async function fetchGoogleStockNews(query){
   try{
     const feed=`https://news.google.com/rss/search?q=${encodeURIComponent(query+' when:14d')}&hl=ko&gl=KR&ceid=KR:ko`;
-    const r=await fetchProxyFast(feed,6500), text=await r.text();
-    const xml=new DOMParser().parseFromString(text,'text/xml');
-    return [...xml.querySelectorAll('item')].slice(0,5).map(it=>({
-      title:(it.querySelector('title')?.textContent||'관련 기사').trim(),
-      url:(it.querySelector('link')?.textContent||'#').trim(),
-      site:(it.querySelector('source')?.textContent||'Google 뉴스').trim(),
-      date:(it.querySelector('pubDate')?.textContent||'').slice(0,16)
-    }));
-  }catch(e){ return []; }
+    return await fetchParsedFast(feed,async r=>{
+      const xml=new DOMParser().parseFromString(await r.text(),'text/xml');
+      const items=[...xml.querySelectorAll('item')].slice(0,5).map(it=>({
+        title:(it.querySelector('title')?.textContent||'관련 기사').trim(),
+        url:(it.querySelector('link')?.textContent||'').trim(),
+        site:(it.querySelector('source')?.textContent||'Google 뉴스').trim(),
+        date:(it.querySelector('pubDate')?.textContent||'').slice(0,16)
+      })).filter(x=>/^https?:\/\//i.test(x.url));
+      return items.length?items:null;
+    },{preferProxy:true,timeout:6500});
+  }catch(e){return [];}
 }
 function readUsDetailCache(sym){ try{return JSON.parse(localStorage.getItem('usDetail:'+sym)||'null');}catch(e){return null;} }
 function writeUsDetailCache(sym,data){ try{localStorage.setItem('usDetail:'+sym,JSON.stringify({...data,savedAt:Date.now()}));}catch(e){} }
 function mapFmpNews(items){ return (Array.isArray(items)?items:[]).map(x=>({title:x.title||x.text||'관련 기사',url:x.url||x.link||'#',site:x.site||x.publisher||'',date:(x.publishedDate||x.date||'').slice(0,10)})); }
 async function fetchJsonOneFallback(url,accept){
+  const secret=new URL(url).searchParams.has('apikey');
   const proxy=PROXIES()[0], candidates=[url];
-  if(proxy) candidates.push(proxy(url));
+  if(proxy&&!secret) candidates.push(proxy(url));
   for(const candidate of candidates){
     try{const r=await fetchT(candidate,5500); if(!r.ok) continue; const d=await r.json(); if(accept(d)) return d;}catch(e){}
   }
@@ -1352,9 +1448,16 @@ async function loadKrStockDetail(stock){
   renderKrStockDetail(stock);
 }
 const KR_RANK_CACHE_KEY='krRankFilteredV2';
-function readKrCache(){ try{return JSON.parse(localStorage.getItem(KR_RANK_CACHE_KEY)||'null')||{gain:null,lose:null};}catch(e){return {gain:null,lose:null};} }
-let _krCache=readKrCache();
-let _krLoading=false;
+const KR_SOURCES_KEY='marketDeskKrSourcesV1';
+const KR_SOURCES=[
+  {id:'kospiRise',side:'gain',market:'KOSPI',url:'https://finance.naver.com/sise/sise_rise.naver?sosok=0'},
+  {id:'kosdaqRise',side:'gain',market:'KOSDAQ',url:'https://finance.naver.com/sise/sise_rise.naver?sosok=1'},
+  {id:'kospiFall',side:'lose',market:'KOSPI',url:'https://finance.naver.com/sise/sise_fall.naver?sosok=0'},
+  {id:'kosdaqFall',side:'lose',market:'KOSDAQ',url:'https://finance.naver.com/sise/sise_fall.naver?sosok=1'}
+];
+const _krSources=readTimed(KR_SOURCES_KEY,7*24*HOUR)?.data||{};
+const legacyRanks=readLocalJson(KR_RANK_CACHE_KEY)||{};
+let _krLoading=false,_krRound=0;
 function mergeKrRows(...groups){
   const byCode=new Map();
   for(const group of groups){
@@ -1362,31 +1465,36 @@ function mergeKrRows(...groups){
   }
   return [...byCode.values()];
 }
-function krRankError(url){ return `<div class="err">네이버 순위 연결이 지연되고 있어요.<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:9px"><button class="refresh" onclick="loadKRStocks()">다시 시도</button><a class="detail-action" href="${url}" target="_blank" rel="noopener">네이버에서 보기 ↗</a></div></div>`; }
+function krRankError(url){return delayedPanel('네이버 순위 연결이 지연되고 있어요.','loadKRStocks()',url,'네이버에서 보기');}
+function renderKRSides(){
+  for(const side of ['gain','lose']){
+    const specs=KR_SOURCES.filter(x=>x.side===side);
+    const rec=specs.map(x=>_krSources[x.id]).filter(x=>x&&Date.now()-x.at<=7*24*HOUR);
+    const fresh=rec.filter(x=>x.at>=_krRound).length;
+    const arr=mergeKrRows(...rec.map(x=>x.rows)).filter(s=>side==='gain'?s.ch>0:s.ch<0).sort((a,b)=>side==='gain'?b.ch-a.ch:a.ch-b.ch).slice(0,10);
+    const el=$(side==='gain'?'kr-gainers':'kr-losers');
+    if(rec.length){
+      const note=dataStatus('코스피·코스닥 '+fresh+'/2 갱신 · 최근 '+receivedAt(Math.max(...rec.map(x=>x.at)))+(fresh<rec.length?' · 이전 값 포함':''),fresh<2);
+      el.innerHTML=note+(arr.length?renderKRRows(arr):'<div class="loading">수신된 시장에 조건을 충족한 종목이 없어요.</div>');
+    }else if(Array.isArray(legacyRanks[side])&&legacyRanks[side].length){
+      el.innerHTML=dataStatus('이전 저장 순위 · 수신 시각 미상',true)+renderKRRows(legacyRanks[side].slice(0,10));
+    }else{
+      el.innerHTML=_krLoading?'<div class="loading">국내 주식 순위 연결 중…</div>':krRankError(specs[0].url);
+    }
+  }
+}
 async function loadKRStocks(){
   if(_krLoading) return;
-  if(_krCache.gain) $('kr-gainers').innerHTML=renderKRRows(_krCache.gain.slice(0,10));
-  if(_krCache.lose) $('kr-losers').innerHTML=renderKRRows(_krCache.lose.slice(0,10));
-  _krLoading=true;
+  _krLoading=true;_krRound=Date.now();renderKRSides();
   try{
-    const [kospiRise,kosdaqRise,kospiFall,kosdaqFall]=await Promise.all([
-      fetchNaverRank('https://finance.naver.com/sise/sise_rise.naver?sosok=0'),
-      fetchNaverRank('https://finance.naver.com/sise/sise_rise.naver?sosok=1'),
-      fetchNaverRank('https://finance.naver.com/sise/sise_fall.naver?sosok=0'),
-      fetchNaverRank('https://finance.naver.com/sise/sise_fall.naver?sosok=1'),
-    ]);
-    const rise=mergeKrRows(kospiRise,kosdaqRise).filter(s=>s.ch>0).sort((a,b)=>b.ch-a.ch).slice(0,10);
-    const fall=mergeKrRows(kospiFall,kosdaqFall).filter(s=>s.ch<0).sort((a,b)=>a.ch-b.ch).slice(0,10);
-    if(rise.length) _krCache.gain=rise;
-    if(fall.length) _krCache.lose=fall;
-    if(rise.length||fall.length){ try{localStorage.setItem(KR_RANK_CACHE_KEY,JSON.stringify(_krCache));}catch(e){} }
-    $('kr-gainers').innerHTML = _krCache.gain?.length? renderKRRows(_krCache.gain.slice(0,10)) : krRankError('https://finance.naver.com/sise/sise_rise.naver');
-    $('kr-losers').innerHTML  = _krCache.lose?.length? renderKRRows(_krCache.lose.slice(0,10)) : krRankError('https://finance.naver.com/sise/sise_fall.naver');
-  }catch(e){
-    if(!_krCache.gain) $('kr-gainers').innerHTML=krRankError('https://finance.naver.com/sise/sise_rise.naver');
-    if(!_krCache.lose) $('kr-losers').innerHTML=krRankError('https://finance.naver.com/sise/sise_fall.naver');
+    await Promise.all(KR_SOURCES.map(async spec=>{
+      const rows=await fetchNaverRank(spec.url);
+      if(rows===null) return;
+      _krSources[spec.id]={rows,at:Date.now()};
+      writeTimed(KR_SOURCES_KEY,_krSources);renderKRSides();
+    }));
   }finally{
-    _krLoading=false;
+    _krLoading=false;renderKRSides();
   }
 }
 
@@ -1409,25 +1517,32 @@ const EV_KO=[
   ['Flash Services PMI','서비스 PMI(속보)'],
 ];
 function evKo(name){ if(!name) return ''; for(const [en,ko] of EV_KO){ if(name.includes(en)) return ko; } return name; }
-let _calCache=null;
+const CAL_CACHE_KEY='marketDeskCalendarV1';
+const calSaved=readTimed(CAL_CACHE_KEY,48*HOUR);
+let _calCache=calSaved?.data||null,_calAt=calSaved?.at||0,_calLoading=false,_calLastOK=false;
+function showCalendar(){
+  if(_calCache&&Date.now()-_calAt<=48*HOUR){
+    renderCalendar(_calCache);
+    $('calendar').insertAdjacentHTML('afterbegin',dataStatus((_calLastOK?'수신 ':_calLoading?'이전 일정 · 갱신 중 · 수신 ':'이전 일정 · 연결 지연 · 수신 ')+receivedAt(_calAt),!_calLastOK));
+  }else{
+    $('calendar').innerHTML=_calLoading?'<div class="loading">경제 캘린더 연결 중…</div>':delayedPanel('경제 캘린더 연결이 지연되고 있어요.','loadCalendar()','https://www.forexfactory.com/calendar','원본 일정 보기');
+  }
+}
 async function loadCalendar(){
+  if(_calLoading) return;
+  _calLoading=true;_calLastOK=false;showCalendar();
   const srcs=[
     'https://cdn-nfs.faireconomy.media/ff_calendar_thisweek.json',
-    'https://nfs.faireconomy.media/ff_calendar_thisweek.json',
+    'https://nfs.faireconomy.media/ff_calendar_thisweek.json'
   ];
-  let data=null;
-  for(const src of srcs){
+  try{
+    for(const src of srcs){
       try{
-        const r=await fetchProxyFast(src,7000);
-        const txt=await r.text();
-        if(txt.trim().charAt(0)!=='[') continue; // 차단/HTML 응답 거르기
-        const d=JSON.parse(txt);
-        if(Array.isArray(d) && d.length){ data=d; break; }
+        const rows=await fetchJsonFast(src,d=>Array.isArray(d)&&d.length>0&&d.some(e=>e&&e.date&&e.title&&e.country),{preferProxy:true,timeout:5000});
+        _calCache=rows;_calAt=Date.now();_calLastOK=true;writeTimed(CAL_CACHE_KEY,rows,_calAt);break;
       }catch(e){}
-  }
-  if(data) _calCache=data;
-  if(!_calCache){ $('calendar').innerHTML='<div class="loading">불러오는 중… (자동 재시도) — 계속 안 뜨면 알려줘요</div>'; return; }
-  renderCalendar(_calCache);
+    }
+  }finally{_calLoading=false;showCalendar();}
 }
 function renderCalendar(src){
   const nowMs=Date.now();
@@ -1472,45 +1587,75 @@ function renderCalendar(src){
 }
 
 /* ---------- 전체 로드 ---------- */
+let _allLoading=false;
 async function loadAll(){
-  $('updated').textContent='갱신 중…';
-  await Promise.all([loadCrypto(),loadMovers(),loadFng()]);
-  const now=new Date();
-  const p=n=>String(n).padStart(2,'0');
-  $('updated').textContent=`갱신: ${p(now.getHours())}:${p(now.getMinutes())}:${p(now.getSeconds())}`;
+  if(_allLoading) return;
+  _allLoading=true;
+  try{
+    $('updated').textContent='갱신 중…';
+    await Promise.allSettled([loadCrypto(),loadMovers(),loadFng(),loadCryptoMetrics()]);
+    const now=new Date();const p=n=>String(n).padStart(2,'0');
+    $('updated').textContent=`갱신: ${p(now.getHours())}:${p(now.getMinutes())}:${p(now.getSeconds())}`;
+  }finally{_allLoading=false;}
 }
-function manualRefresh(){ loadAll(); loadMetrics(); loadKRStocks(); loadNews(); loadCalendar(); }
-
+function manualRefresh(){loadAll();loadMetrics();loadKRStocks();loadNews();loadCalendar();}
 /* ---------- 내 프록시 설정 ---------- */
+function validProxyBase(value){
+  if(!value.trim()) return '';
+  try{
+    const u=new URL(value.trim());
+    if(u.protocol!=='https:'||u.username||u.password||u.search||u.hash) return null;
+    return u.href.replace(/\/+$/,'');
+  }catch(e){return null;}
+}
+let _proxyRefreshTimer=null;
 function saveProxy(){
-  const el=document.getElementById('proxyInput'); if(!el) return;
-  let v=el.value.trim().replace(/\/+$/,'');
-  writeSaved('proxyBase',v);
+  const el=$('proxyInput');if(!el)return;
+  const v=validProxyBase(el.value);
+  if(v===null){$('proxy-status').textContent='https:// 로 시작하는 기본 주소만 입력해 주세요.';return;}
+  writeSaved('proxyBase',v);el.value=v;
+  if(location.hash.startsWith('#proxy=')) history.replaceState(null,'',location.pathname+location.search);
   updateProxyStatus();
-  manualRefresh();
+  clearTimeout(_proxyRefreshTimer);
+  // Finish existing bounded requests rather than duplicate them; then reload
+  // using the now-saved personal route.
+  function refreshWhenReady(){
+    if(_allLoading||_metricsLoading||_krLoading||_newsLoading||_calLoading){
+      _proxyRefreshTimer=setTimeout(refreshWhenReady,250);return;
+    }
+    manualRefresh();
+  }
+  refreshWhenReady();
 }
 function updateProxyStatus(){
-  const my=getProxyBase();
-  const el=document.getElementById('proxy-status');
-  const inp=document.getElementById('proxyInput');
-  if(el){ el.textContent = my?'✓ 내 프록시 사용 중':'공용 프록시 사용 중'; el.style.color = my?'var(--up)':'var(--muted)'; }
-  if(inp && my && !inp.value) inp.value=my;
+  const my=getProxyBase(),el=$('proxy-status'),inp=$('proxyInput');
+  if(el){el.textContent=my?'✓ 내 프록시 사용 중':'공용 프록시 사용 중 · 연결 지연 가능';el.style.color=my?'var(--up)':'var(--muted)';}
+  if(inp&&my&&!inp.value)inp.value=my;
 }
-updateProxyStatus();
+function prefillProxyFromLink(){
+  if(!location.hash.startsWith('#proxy=')) return;
+  try{
+    const v=validProxyBase(decodeURIComponent(location.hash.slice(7)));
+    if(!v)return;
+    $('proxyInput').value=v;
+    const settings=document.querySelector('.settings');
+    if(settings)settings.open=true;
+    $('proxy-status').textContent='주소를 확인하고 저장을 눌러 적용하세요. (아직 변경되지 않음)';
+  }catch(e){}
+}
+updateProxyStatus();prefillProxyFromLink();
 
-// 첫 로드 (프록시 요청을 시간차로 분산 → 동시 과부하 방지)
-loadAll();                       // 코인·공포탐욕
-loadUSStocks();                  // 미국주식 마지막 성공값 즉시 표시
-setTimeout(loadCalendar, 800);   // 경제 캘린더
-setTimeout(loadCalendar, 20000); // 캘린더 재시도
-setTimeout(loadCalendar, 45000); // 캘린더 재시도
-setTimeout(loadMetrics,   150);  // 지표 (묶음 1요청)
-setTimeout(loadNews,      700);  // 뉴스
-setTimeout(loadKRStocks, 1200);  // 국내주식
-// 워밍업 — 빈칸 빨리 채우기
-setTimeout(loadMetrics,  25000);
-setTimeout(loadNews,     32000);
-setTimeout(loadKRStocks, 38000);
+// Restore recent successful data immediately, then refresh independent sections.
+// Avoid overlapping startup retries and duplicate proxy requests.
+loadAll();loadMetrics();loadKRStocks();
+setTimeout(loadCalendar,300);
+setTimeout(loadNews,550);
+setTimeout(()=>{
+  if(!_metricCache['^IXIC']&&!_metricsLoading)loadMetrics();
+  if(!_calCache&&!_calLoading)loadCalendar();
+  if(!_allNews.length&&!_newsLoading)loadNews();
+  if(!Object.keys(_krSources).length&&!_krLoading)loadKRStocks();
+},30000);
 
 // 갱신 주기 (프록시 부담 분산)
 setInterval(loadAll,     60000);   // 코인·공포탐욕: 1분

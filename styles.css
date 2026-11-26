@@ -254,3 +254,8 @@
     #calendar{columns:1}.cal-row{align-items:flex-start;flex-wrap:wrap}.cal-event{flex-basis:55%}.cal-vals{margin-left:auto}.brand h1{font-size:18px}.clock .time{font-size:17px}
     .vol-row{grid-template-columns:26px 1fr 68px 60px;gap:7px}.vol-row .vol-metric:nth-child(4),.vol-row .vol-metric:nth-child(5){display:none}.stock-drawer{padding:20px 16px}.detail-title{font-size:23px}.detail-meta{grid-template-columns:1fr}
   }
+
+/* Data freshness is shown compactly without changing the dashboard layout. */
+.data-status{color:var(--muted);font-size:10px;line-height:1.45;padding:4px 0 7px;overflow-wrap:anywhere}
+.data-status.delayed{color:var(--amber)}
+#news>.data-status{grid-column:1/-1}
