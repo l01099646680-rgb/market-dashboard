@@ -14,6 +14,8 @@
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
 <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
 <link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="./pwa-install.css">
+<script defer src="./pwa-install.js"></script>
 </head>
 <body>
 <div class="sticky-top">
@@ -37,6 +39,7 @@
 <div class="toolbar">
   <div class="toolbar-copy"><strong>오늘의 시장을 한눈에</strong><span>주요 자산, 변동성, 일정과 뉴스를 실시간으로 확인하세요.</span></div>
   <div class="toolbar-actions">
+    <button type="button" id="pwa-install" hidden>앱 설치</button>
     <button class="refresh" onclick="manualRefresh()">↻ 데이터 새로고침</button>
     <details class="settings">
       <summary class="refresh">⚙ 설정</summary>
@@ -165,5 +168,13 @@
 </div>
 
 <script src="app.js"></script>
+<dialog id="pwa-help" aria-labelledby="pwa-help-title" aria-describedby="pwa-help-text">
+  <h2 id="pwa-help-title">마켓데스크 앱 설치</h2>
+  <p id="pwa-help-text"></p>
+  <div class="pwa-help-actions">
+    <form method="dialog"><button type="submit" autofocus>닫기</button></form>
+    <button type="button" id="pwa-install-now" hidden>설치</button>
+  </div>
+</dialog>
 </body>
 </html>
