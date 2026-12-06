@@ -55,8 +55,8 @@ function writeSaved(name,value){
 // Start the next permitted route only if the first is slow; abort the rest
 // as soon as a response has been parsed and validated. One deadline covers
 // headers AND the response body, not one timeout per proxy.
-function fetchParsedFast(target,parse,{preferProxy=false,timeout=6500}={}){
-  const proxies=PROXIES().map(p=>p(target));
+function fetchParsedFast(target,parse,{preferProxy=false,directOnly=false,timeout=6500}={}){
+  const proxies=directOnly?[]:PROXIES().map(p=>p(target));
   const routes=[...new Set(preferProxy?[...proxies,target]:[target,...proxies])];
   const ctrl=new AbortController();
   return new Promise((resolve,reject)=>{
@@ -258,13 +258,13 @@ function updateTicker(){
   const one=items.map(it=>{
     const cls=it.ch>0?'up':(it.ch<0?'down':'flat');
     const arr=it.ch>0?'▲':(it.ch<0?'▼':'·');
-    const chs=(it.ch>0?'+':'')+it.ch.toFixed(2)+'%';
-    return `<span class="tk"><span class="tk-name">${it.name}</span><span class="tk-val">${it.price}</span><span class="tk-chg ${cls}">${arr}${chs}</span></span>`;
+    const change=Number.isFinite(it.ch)?`<span class="tk-chg ${cls}">${arr}${chgStr(it.ch)}</span>`:'';
+    return `<span class="tk"><span class="tk-name">${it.name}</span><span class="tk-val">${it.price}</span>${change}</span>`;
   }).join('');
   el.innerHTML=one+one; // 이음새 없는 무한 스크롤용 2배
 }
 
-/* ---------- 마켓 지표 (Yahoo via proxy + 크립토 계산) ---------- */
+/* ---------- 마켓 지표 ---------- */
 const METRICS=[
   // 지수
   {grp:'index', sym:'^IXIC', name:'나스닥', tv:'NASDAQ:IXIC'},
@@ -310,7 +310,69 @@ const KR_LEADERS=[
   {sym:'329180.KS', code:'329180', name:'HD현대중공업'},
   {sym:'105560.KS', code:'105560', name:'KB금융'},
 ];
+const NAVER_METRICS=[
+  {group:'domesticIndex',param:'domesticIndexCodes',symbols:{KOSPI:'^KS11',KOSDAQ:'^KQ11'}},
+  {group:'foreignIndex',param:'foreignIndexCodes',symbols:{'.IXIC':'^IXIC','.INX':'^GSPC','.VIX':'^VIX'}},
+  {group:'governmentBond',param:'bondCodes',symbols:{'US10YT=RR':'^TNX','US2YT=RR':'2YY=F'}},
+  {group:'commodity',param:'commodityCodes',symbols:{GCcv1:'GC=F',SIcv1:'SI=F',CLcv1:'CL=F'}},
+];
+const FX_METRICS={DXY:'DX-Y.NYB',USDKRW:'KRW=X',EURUSD:'EURUSD=X',USDJPY:'JPY=X',GBPUSD:'GBPUSD=X'};
+const QUOTE_MAX_AGE=7*24*HOUR;
+const mobileMarket=window.matchMedia('(max-width: 700px)').matches;
 let _usdkrw=null;
+function quoteNumber(value){
+  if(typeof value==='number') return Number.isFinite(value)?value:null;
+  if(typeof value!=='string'||!value.trim()) return null;
+  const n=Number(value.replace(/[,％%]/g,'').replace(/−/g,'-'));
+  return Number.isFinite(n)?n:null;
+}
+function sourceQuote(value,change,timestamp,source,label){
+  const price=quoteNumber(value),asOf=Date.parse(timestamp);
+  if(price===null||price<=0||!Number.isFinite(asOf)||Date.now()-asOf>QUOTE_MAX_AGE||asOf>Date.now()+60000) return null;
+  return {price,ch:quoteNumber(change),asOf,source,label};
+}
+function parseNaverMetrics(data){
+  const quotes={};
+  for(const {group,symbols} of NAVER_METRICS){
+    for(const [code,sym] of Object.entries(symbols)){
+      const p=data?.[group]?.[code]?.price;
+      if(!p) continue;
+      const label=p.marketState==='CLOSE'?'장 마감':p.priceDataType==='delayedPrice'?'지연 시세':'';
+      const q=sourceQuote(p.currentYield??p.currentPrice,p.yieldChangeRate??p.changeRate,p.localTradedAt,'네이버 증권',label);
+      if(q) quotes[sym]=q;
+    }
+  }
+  return Object.keys(quotes).length?quotes:null;
+}
+function parseFxMetrics(data){
+  const quotes={};
+  for(const [code,sym] of Object.entries(FX_METRICS)){
+    const p=data?.[code];
+    if(!p) continue;
+    const closed=p.marketState==='closed',delayed=p.stale===true;
+    const q=sourceQuote(p.mid,closed||delayed?null:p.dayDiffPercent,p.lastQuoteAt,'Biquote 중개사 호가',
+      closed?'장 마감 · 참고':delayed?'지연 · 참고':'참고');
+    if(q) quotes[sym]=q;
+  }
+  return Object.keys(quotes).length?quotes:null;
+}
+async function fetchMarketSource(path,params,parse,options){
+  const target=new URL(path);
+  target.search=params;
+  try{
+    return await fetchParsedFast(target.href,async r=>parse(await r.json()),options);
+  }catch(e){return null;}
+}
+function fetchNaverMetrics(){
+  const params=new URLSearchParams({includeBreadth:'false',includeTrend:'false'});
+  for(const {param,symbols} of NAVER_METRICS) params.set(param,Object.keys(symbols).join(','));
+  return fetchMarketSource('https://stock.naver.com/api/securityService/integration/v1/indicators',params,parseNaverMetrics,{timeout:4800});
+}
+function fetchFxMetrics(){
+  const params=new URLSearchParams();
+  for(const code of Object.keys(FX_METRICS)) params.append('symbols',code);
+  return fetchMarketSource('https://biquote.io/api/latest',params,parseFxMetrics,{directOnly:true,timeout:4200});
+}
 function yahooQuote(price,previous,percent){
   if(!Number.isFinite(price)||price<=0) return null;
   const ch=Number.isFinite(previous)&&previous>0?(price-previous)/previous*100:(Number.isFinite(percent)?percent:null);
@@ -357,15 +419,15 @@ function fmtMetricVal(item, price){
   if(item.unit==='₩') return '₩'+price.toLocaleString('en-US',{maximumFractionDigits: item.dec??0});
   return price.toLocaleString('en-US',{maximumFractionDigits: item.dec??2});
 }
-function metricRow(name, valStr, ch, note, valCls, tv){
+function metricRow(name, valStr, ch, note, valCls, tv, quoteInfo){
   const chHtml = (typeof ch==='number' && !isNaN(ch))
     ? `<span class="chg ${chgClass(ch)}">${arrow(ch)} ${chgStr(ch)}</span>`
     : `<span class="chg flat"></span>`;
-  const inner = `<span class="mname">${name}${note?`<small>${note}</small>`:''}</span>
+  const inner = `<span class="mname">${name}${note?`<small>${escHtml(note)}</small>`:''}</span>
     <span class="mval ${valCls||''}">${valStr}</span>
     ${chHtml}`;
   return tv
-    ? `<a class="mrow tv-link" href="${tvUrl(tv)}" target="_blank" rel="noopener">${inner}</a>`
+    ? `<a class="mrow tv-link" href="${tvUrl(tv)}" target="_blank" rel="noopener"${quoteInfo?` title="${escAttr(quoteInfo)}"`:''}>${inner}</a>`
     : `<div class="mrow">${inner}</div>`;
 }
 // 동시 호출 수 제한 (프록시 과부하 방지)
@@ -376,13 +438,19 @@ async function mapPool(items, worker, poolSize){
   return out;
 }
 const MARKET_CACHE_KEY='marketDeskQuotesV1';
-const cachedQuotes=readTimed(MARKET_CACHE_KEY,7*24*HOUR);
+const cachedQuotes=readTimed(MARKET_CACHE_KEY,QUOTE_MAX_AGE);
 const _metricCache={};
 for(const [sym,q] of Object.entries(cachedQuotes?.data||{})){
-  if(q&&Number.isFinite(q.price)&&Number.isFinite(q.ch)&&q.price>0&&Number.isFinite(q.at)&&Date.now()-q.at<7*24*HOUR)
+  if(validMarketQuote(q)&&Number.isFinite(q.at)&&Date.now()-q.at<QUOTE_MAX_AGE)
     _metricCache[sym]=q;
 }
+function validMarketQuote(q){
+  return q&&Number.isFinite(q.price)&&q.price>0&&(Number.isFinite(q.ch)||q.ch===null);
+}
 let _metricsLoading=false,_metricRoundStart=0;
+function receivedThisRound(sym){
+  return _metricCache[sym]?.at>=_metricRoundStart;
+}
 function metricStatus(symbols){
   const quotes=symbols.map(sym=>_metricCache[sym]).filter(Boolean);
   const fresh=quotes.filter(q=>_metricRoundStart&&q.at>=_metricRoundStart).length;
@@ -401,7 +469,7 @@ function mergeQuotes(map){
   const allowed=new Set([...METRICS,...US_LARGE_CAPS,...KR_LEADERS].map(m=>m.sym));
   let n=0;
   for(const [sym,q] of Object.entries(map)){
-    if(allowed.has(sym)&&q&&Number.isFinite(q.price)&&Number.isFinite(q.ch)){
+    if(allowed.has(sym)&&validMarketQuote(q)){
       _metricCache[sym]={...q,at:now}; n++;
     }
   }
@@ -426,7 +494,10 @@ function renderMarketMetrics(){
     const rows=list.map(m=>{
       const d=_metricCache[m.sym];
       if(m.sym==='KRW=X'&&d) _usdkrw=d.price;
-      return d?metricRow(m.name,fmtMetricVal(m,d.price),d.ch,m.note,'',m.tv):metricRow(m.name,'—',NaN,m.note,'',m.tv);
+      if(!d) return metricRow(m.name,'—',NaN,m.note,'',m.tv);
+      const note=[m.note,d.label].filter(Boolean).join(' · ');
+      const quoteInfo=d.asOf?d.source+' · '+receivedAt(d.asOf)+' KST':'';
+      return metricRow(m.name,fmtMetricVal(m,d.price),d.ch,note,'',m.tv,quoteInfo);
     }).join('');
     $('grp-'+grp).innerHTML=metricStatus(list.map(m=>m.sym))+rows;
   }
@@ -436,29 +507,42 @@ function renderMarketMetrics(){
   updateTicker();
   renderCryptoMetrics();
 }
+function showMarketQuotes(quotes){
+  if(mergeQuotes(quotes)) renderMarketMetrics();
+}
+async function loadCoreMetrics(){
+  await Promise.all([
+    fetchNaverMetrics().then(showMarketQuotes),
+    fetchFxMetrics().then(showMarketQuotes),
+  ]);
+  const missing=METRICS.filter(m=>!receivedThisRound(m.sym));
+  if(!missing.length) return;
+  showMarketQuotes(await fetchSparkChunk(missing.map(m=>m.sym)));
+  await Promise.all(missing.filter(m=>!receivedThisRound(m.sym)).slice(0,5).map(async m=>{
+    const quote=await fetchYahoo(m.sym);
+    if(quote) showMarketQuotes({[m.sym]:quote});
+  }));
+}
+async function loadStockMetrics(){
+  const groups=[
+    US_LARGE_CAPS.slice(0,20).map(m=>m.sym),
+    [...KR_LEADERS.map(m=>m.sym),...US_LARGE_CAPS.slice(20).map(m=>m.sym)]
+  ];
+  await Promise.all(groups.map(async symbols=>showMarketQuotes(await fetchSparkChunk(symbols))));
+  const missing=[...US_LEADERS,...KR_LEADERS].filter(m=>!receivedThisRound(m.sym)).slice(0,3);
+  await Promise.all(missing.map(async m=>{
+    const quote=await fetchYahoo(m.sym);
+    if(quote) showMarketQuotes({[m.sym]:quote});
+  }));
+}
 async function loadMetrics(){
   if(_metricsLoading) return;
   _metricsLoading=true; _metricRoundStart=Date.now();
   renderMarketMetrics();
   try{
-    // Independent groups; never wait for the slowest group before rendering.
-    const groups=[
-      METRICS.map(m=>m.sym),
-      US_LARGE_CAPS.slice(0,20).map(m=>m.sym),
-      [...KR_LEADERS.map(m=>m.sym),...US_LARGE_CAPS.slice(20).map(m=>m.sym)]
-    ];
-    await Promise.all(groups.map(async symbols=>{
-      const map=await fetchSparkChunk(symbols);
-      if(mergeQuotes(map)) renderMarketMetrics();
-    }));
-    // Only one bounded fallback batch for missing core quotes: no serial
-    // 20-symbol waterfall when the data provider/proxy is unavailable.
-    const core=[...METRICS,...US_LEADERS,...KR_LEADERS];
-    const missing=core.filter(m=>!_metricCache[m.sym]||_metricCache[m.sym].at<_metricRoundStart).slice(0,6);
-    await Promise.all(missing.map(async m=>{
-      const data=await fetchYahoo(m.sym);
-      if(data&&mergeQuotes({[m.sym]:data})) renderMarketMetrics();
-    }));
+    const core=loadCoreMetrics();
+    const stocks=mobileMarket?new Promise(resolve=>setTimeout(resolve,2000)).then(loadStockMetrics):loadStockMetrics();
+    await Promise.allSettled([core,stocks]);
   }finally{
     _metricsLoading=false;
     renderMarketMetrics();
@@ -1456,9 +1540,10 @@ updateProxyStatus();prefillProxyFromLink();
 
 // Restore recent successful data immediately, then refresh independent sections.
 // Avoid overlapping startup retries and duplicate proxy requests.
-loadAll();loadMetrics();loadKRStocks();
+loadMetrics();loadAll();
+if(mobileMarket) setTimeout(loadKRStocks,3500); else loadKRStocks();
 setTimeout(loadCalendar,300);
-setTimeout(loadNews,550);
+setTimeout(loadNews,mobileMarket?4500:550);
 setTimeout(()=>{
   if(!_metricCache['^IXIC']&&!_metricsLoading)loadMetrics();
   if(!_allNews.length&&!_newsLoading)loadNews();
