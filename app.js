@@ -22,9 +22,148 @@ function arrow(c){ return c>0?'▲':(c<0?'▼':'·'); }
 function escAttr(v){ return String(v??'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function escHtml(v){ return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
-/* ---------- 트레이딩뷰 차트 링크 ---------- */
-function tvUrl(sym){ return `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(sym)}`; }
 function coinTv(symbol){ return `BINANCE:${symbol.toUpperCase()}USDT`; }
+
+/* ---------- 종목 행 아래 차트 ---------- */
+let inlineChart=null;
+function chartAttrs(symbol,name){
+  return `type="button" data-chart-symbol="${escAttr(symbol)}" data-chart-name="${escAttr(name)}" aria-expanded="false"`;
+}
+const NYSE_STOCKS=new Set(['BRK.B','JPM','LLY','V','MA','XOM','ORCL','BAC','KO','DIS','IBM','CVX','UNH','MCD','HD']);
+function stockChartSymbol(market,symbol,code){
+  if(market==='KR') return 'KRX:'+(code||symbol.replace(/\.(KS|KQ)$/,''));
+  const ticker=symbol.toUpperCase().replace(/^BRK-B$/,'BRK.B');
+  return (NYSE_STOCKS.has(ticker)?'NYSE:':'NASDAQ:')+ticker;
+}
+function closeInlineChart(returnFocus=false){
+  if(!inlineChart) return;
+  const {trigger,panel}=inlineChart;
+  inlineChart=null;
+  panel.remove();
+  trigger.setAttribute('aria-expanded','false');
+  trigger.removeAttribute('aria-controls');
+  if(returnFocus) trigger.focus();
+}
+function renderChartRows(list,html){
+  if(inlineChart?.panel.parentElement!==list){
+    list.innerHTML=html;
+    return;
+  }
+  const {trigger,panel}=inlineChart;
+  const template=document.createElement('template');
+  template.innerHTML=html;
+  const rows=[...template.content.children];
+  const index=rows.findIndex(row=>row.dataset.chartSymbol===trigger.dataset.chartSymbol);
+  if(index<0){
+    closeInlineChart();
+    list.innerHTML=html;
+    return;
+  }
+  // Refresh quotes around the selected row without detaching its chart.
+  const replacement=rows[index];
+  for(const attr of replacement.attributes){
+    if(attr.name!=='aria-expanded') trigger.setAttribute(attr.name,attr.value);
+  }
+  if(!replacement.hasAttribute('title')) trigger.removeAttribute('title');
+  trigger.replaceChildren(...replacement.childNodes);
+  for(const child of [...list.children]){
+    if(child!==trigger&&child!==panel) child.remove();
+  }
+  trigger.before(...rows.slice(0,index));
+  panel.after(...rows.slice(index+1));
+}
+const FRED_CHARTS={'NASDAQ:IXIC':'NASDAQCOM','SP:SPX':'SP500','TVC:VIX':'VIXCLS'};
+function inlineChartImage(symbol){
+  const code=symbol.startsWith('KRX:')?symbol.slice(4):'';
+  const naverCharts='https://ssl.pstatic.net/imgfinance/chart/';
+  if(/^\d[A-Z0-9]{5}$/.test(code)) return {url:naverCharts+'item/candle/day/'+code+'.png',source:'네이버 증권 · 일봉'};
+  if(code==='KOSPI'||code==='KOSDAQ') return {url:naverCharts+'main/'+code+'.png',source:'네이버 증권 · 당일 흐름'};
+  const series=FRED_CHARTS[symbol];
+  if(!series) return null;
+  const start=new Date(Date.now()-90*24*3600000).toISOString().slice(0,10);
+  const url=new URL('https://fred.stlouisfed.org/graph/fredgraph.png');
+  url.search=new URLSearchParams({id:series,cosd:start,width:'500',height:'265'}).toString();
+  return {url:url.href,source:'FRED · 최근 3개월 일별 종가'};
+}
+function mountInlineChart(panel,symbol,name){
+  const body=panel.querySelector('.inline-chart-body');
+  const status=panel.querySelector('.inline-chart-status');
+  const source=panel.querySelector('.inline-chart-source');
+  const image=inlineChartImage(symbol);
+  const element=document.createElement(image?'img':'iframe');
+  panel.classList.toggle('inline-chart-graphic',Boolean(image));
+  source.hidden=!image;
+  source.textContent=image?.source||'';
+  status.hidden=false;
+  status.textContent='차트를 불러오는 중…';
+  element.referrerPolicy='strict-origin-when-cross-origin';
+  const timer=setTimeout(()=>{
+    if(body.firstChild===element) status.textContent='차트 연결 지연 · ↻를 눌러 다시 시도';
+  },8500);
+  element.addEventListener('load',()=>{
+    clearTimeout(timer);
+    if(body.firstChild===element) status.hidden=true;
+  },{once:true});
+  element.addEventListener('error',()=>{
+    clearTimeout(timer);
+    if(body.firstChild===element) status.textContent='차트를 불러오지 못했어요 · ↻를 눌러 다시 시도';
+  },{once:true});
+  if(image){
+    element.alt=name+' '+image.source+' 차트';
+    element.src=image.url;
+  }else{
+    element.title=name+' 가격 차트';
+    element.setAttribute('sandbox','allow-scripts allow-same-origin');
+    const url=new URL('https://s.tradingview.com/widgetembed/');
+    url.search=new URLSearchParams({
+      symbol,interval:symbol.startsWith('BINANCE:')?'60':'D',theme:'dark',style:'1',locale:'kr',
+      timezone:'Asia/Seoul',hidesidetoolbar:'1',hidetoptoolbar:'1',symboledit:'0',saveimage:'0',
+      hideideas:'1',withdateranges:'1',popupbutton:'0',toolbarbg:'#101b2c',
+    }).toString();
+    element.src=url.href;
+  }
+  body.replaceChildren(element);
+}
+function toggleInlineChart(trigger){
+  if(inlineChart?.trigger===trigger){closeInlineChart();return;}
+  closeInlineChart();
+  const {chartSymbol:symbol,chartName:name}=trigger.dataset;
+  if(!/^[A-Z0-9_]+:[A-Z0-9_.!-]+$/.test(symbol)) return;
+  const panel=document.createElement('section');
+  panel.id='inline-market-chart';
+  panel.className='inline-chart';
+  panel.setAttribute('aria-labelledby','inline-chart-title');
+  panel.innerHTML=`<div class="inline-chart-head">
+    <strong id="inline-chart-title">${escHtml(name)} 차트</strong>
+    <div class="inline-chart-actions">
+      ${trigger.dataset.market?'<button type="button" data-chart-action="detail">기업 정보</button>':''}
+      <button type="button" data-chart-action="reload" aria-label="차트 다시 불러오기">↻</button>
+      <button type="button" data-chart-action="close" aria-label="차트 닫기">×</button>
+    </div>
+  </div><div class="inline-chart-view">
+    <div class="inline-chart-body"></div>
+    <div class="inline-chart-status" role="status"></div>
+  </div><div class="inline-chart-source" hidden></div>`;
+  panel.addEventListener('click',e=>{
+    const action=e.target.closest('button')?.dataset.chartAction;
+    if(action==='close') closeInlineChart(true);
+    if(action==='reload') mountInlineChart(panel,symbol,name);
+    if(action==='detail') openStockDetailFromRow(trigger);
+  });
+  inlineChart={trigger,panel};
+  trigger.setAttribute('aria-expanded','true');
+  trigger.setAttribute('aria-controls',panel.id);
+  trigger.after(panel);
+  mountInlineChart(panel,symbol,name);
+  const rowBounds=trigger.getBoundingClientRect();
+  if(rowBounds.top<0||rowBounds.bottom>window.innerHeight-150){
+    trigger.scrollIntoView({block:'start'});
+  }
+}
+document.addEventListener('click',e=>{
+  const trigger=e.target.closest('button[data-chart-symbol]');
+  if(trigger) toggleInlineChart(trigger);
+});
 
 /* ---------- 느린/죽은 프록시 빨리 포기 ---------- */
 async function fetchT(url, ms=8000){
@@ -137,16 +276,16 @@ async function loadCrypto(){
     d.sort((a,b)=>order[a.id]-order[b.id]);
     _tickerCrypto=d.map(c=>({name:c.symbol.toUpperCase(), price:'$'+fmtPrice(c.current_price), ch:c.price_change_percentage_24h||0}));
     updateTicker();
-    $('crypto').innerHTML = d.map(c=>{
+    renderChartRows($('crypto'),d.map(c=>{
       const ch=c.price_change_percentage_24h||0;
-      return `<a class="row tv-link" href="${tvUrl(coinTv(c.symbol))}" target="_blank" rel="noopener">
-        <div class="name">${c.symbol.toUpperCase()}<small>${c.name}</small></div>
-        <div class="val">
-          <div class="price">$${fmtPrice(c.current_price)}</div>
-          <div class="chg ${chgClass(ch)}">${arrow(ch)} ${chgStr(ch)}</div>
-        </div>
-      </a>`;
-    }).join('');
+      return `<button class="row chart-trigger" ${chartAttrs(coinTv(c.symbol),c.name)}>
+        <span class="name">${escHtml(c.symbol.toUpperCase())}<small>${escHtml(c.name)}</small></span>
+        <span class="val">
+          <span class="price">$${fmtPrice(c.current_price)}</span>
+          <span class="chg ${chgClass(ch)}">${arrow(ch)} ${chgStr(ch)}</span>
+        </span>
+      </button>`;
+    }).join(''));
   }catch(e){ if(!_tickerCrypto.length) $('crypto').innerHTML='<div class="err">코인 데이터를 불러오지 못했어요. 잠시 후 새로고침.</div>'; else if(!$('crypto').querySelector('.data-status')) $('crypto').insertAdjacentHTML('afterbegin',dataStatus('연결 지연 · 이전 코인 시세',true)); }
 }
 
@@ -176,16 +315,16 @@ async function loadMovers(){
     const gain=sorted.slice(0,10), lose=sorted.slice(-10).reverse();
     const render=arr=>arr.map((c,i)=>{
       const ch=c.price_change_percentage_24h;
-      return `<a class="row tv-link" href="${tvUrl(coinTv(c.symbol))}" target="_blank" rel="noopener">
-        <div class="name"><span class="rank">${i+1}</span>${c.symbol.toUpperCase()}<small>${c.name}</small></div>
-        <div class="val">
-          <div class="price">$${fmtPrice(c.current_price)}</div>
-          <div class="chg ${chgClass(ch)}">${arrow(ch)} ${chgStr(ch)}</div>
-        </div>
-      </a>`;
+      return `<button class="row chart-trigger" ${chartAttrs(coinTv(c.symbol),c.name)}>
+        <span class="name"><span class="rank">${i+1}</span>${escHtml(c.symbol.toUpperCase())}<small>${escHtml(c.name)}</small></span>
+        <span class="val">
+          <span class="price">$${fmtPrice(c.current_price)}</span>
+          <span class="chg ${chgClass(ch)}">${arrow(ch)} ${chgStr(ch)}</span>
+        </span>
+      </button>`;
     }).join('');
-    $('gainers').innerHTML=render(gain);
-    $('losers').innerHTML=render(lose);
+    renderChartRows($('gainers'),render(gain));
+    renderChartRows($('losers'),render(lose));
     const volatile=valid.map(c=>{
       const low=Number(c.low_24h)||0, high=Number(c.high_24h)||0;
       const range=low>0?((high-low)/low)*100:0;
@@ -194,18 +333,18 @@ async function loadMovers(){
       const score=move*.45+range*.35+Math.min(turnover,25)*.2;
       return {...c,range,turnover,score};
     }).filter(c=>c.range>0).sort((a,b)=>b.score-a.score).slice(0,10);
-    $('volatility').innerHTML=volatile.map((c,i)=>`<a class="vol-row tv-link" href="${tvUrl(coinTv(c.symbol))}" target="_blank" rel="noopener">
+    renderChartRows($('volatility'),volatile.map((c,i)=>`<button class="vol-row chart-trigger" ${chartAttrs(coinTv(c.symbol),c.name)}>
       <span class="vol-rank">${String(i+1).padStart(2,'0')}</span>
-      <span class="vol-name">${c.symbol.toUpperCase()}<small>${c.name}</small></span>
+      <span class="vol-name">${escHtml(c.symbol.toUpperCase())}<small>${escHtml(c.name)}</small></span>
       <span class="vol-metric ${chgClass(c.price_change_percentage_24h)}"><small>24H 등락</small>${chgStr(c.price_change_percentage_24h)}</span>
       <span class="vol-metric"><small>장중 범위</small>${c.range.toFixed(1)}%</span>
       <span class="vol-metric"><small>회전율</small>${c.turnover.toFixed(1)}%</span>
       <span class="vol-score">${c.score.toFixed(1)}</span>
-    </a>`).join('');
+    </button>`).join(''));
   }catch(e){
-    $('gainers').innerHTML='<div class="err">불러오기 실패</div>';
-    $('losers').innerHTML='<div class="err">불러오기 실패</div>';
-    $('volatility').innerHTML='<div class="err">변동성 데이터를 불러오지 못했어요.</div>';
+    renderChartRows($('gainers'),'<div class="err">불러오기 실패</div>');
+    renderChartRows($('losers'),'<div class="err">불러오기 실패</div>');
+    renderChartRows($('volatility'),'<div class="err">변동성 데이터를 불러오지 못했어요.</div>');
   }
 }
 
@@ -453,7 +592,7 @@ function metricRow(name, valStr, ch, note, valCls, tv, quoteInfo){
     <span class="mval ${valCls||''}">${valStr}</span>
     ${chHtml}`;
   return tv
-    ? `<a class="mrow tv-link" href="${tvUrl(tv)}" target="_blank" rel="noopener"${quoteInfo?` title="${escAttr(quoteInfo)}"`:''}>${inner}</a>`
+    ? `<button class="mrow chart-trigger" ${chartAttrs(tv,name)}${quoteInfo?` title="${escAttr(quoteInfo)}"`:''}>${inner}</button>`
     : `<div class="mrow">${inner}</div>`;
 }
 // 동시 호출 수 제한 (프록시 과부하 방지)
@@ -509,11 +648,11 @@ function leaderRows(list, cur){
   return list.map(it=>{
     const market=cur==='₩'?'KR':'US';
     const d=_metricCache[it.sym];
-    if(!d) return `<button class="row stock-row" data-market="${market}" data-symbol="${escAttr(it.sym)}" data-code="${escAttr(it.code||'')}" data-name="${escAttr(it.name)}" data-price="" data-change="" onclick="openStockDetailFromRow(this)"><div class="name">${it.name}</div><div class="val"><div class="price flat">—</div></div></button>`;
+    if(!d) return `<button class="row stock-row chart-trigger" ${chartAttrs(stockChartSymbol(market,it.sym,it.code),it.name)} data-market="${market}" data-symbol="${escAttr(it.sym)}" data-code="${escAttr(it.code||'')}" data-name="${escAttr(it.name)}" data-price="" data-change=""><span class="name">${it.name}</span><span class="val"><span class="price flat">—</span></span></button>`;
     const valStr = cur==='₩' ? '₩'+d.price.toLocaleString('en-US',{maximumFractionDigits:0}) : '$'+fmtPrice(d.price);
-    return `<button class="row stock-row" data-market="${market}" data-symbol="${escAttr(it.sym)}" data-code="${escAttr(it.code||'')}" data-name="${escAttr(it.name)}" data-price="${escAttr(valStr)}" data-change="${d.ch}" onclick="openStockDetailFromRow(this)">
-      <div class="name">${it.name}</div>
-      <div class="val"><div class="price">${valStr}</div><div class="chg ${chgClass(d.ch)}">${arrow(d.ch)} ${chgStr(d.ch)}</div></div>
+    return `<button class="row stock-row chart-trigger" ${chartAttrs(stockChartSymbol(market,it.sym,it.code),it.name)} data-market="${market}" data-symbol="${escAttr(it.sym)}" data-code="${escAttr(it.code||'')}" data-name="${escAttr(it.name)}" data-price="${escAttr(valStr)}" data-change="${d.ch}">
+      <span class="name">${it.name}</span>
+      <span class="val"><span class="price">${valStr}</span><span class="chg ${chgClass(d.ch)}">${arrow(d.ch)} ${chgStr(d.ch)}</span></span>
     </button>`;
   }).join('');
 }
@@ -528,10 +667,10 @@ function renderMarketMetrics(){
       const quoteInfo=d.asOf?d.source+' · '+receivedAt(d.asOf)+' KST':'';
       return metricRow(m.name,fmtMetricVal(m,d.price),d.ch,note,'',m.tv,quoteInfo);
     }).join('');
-    $('grp-'+grp).innerHTML=metricStatus(list.map(m=>m.sym))+rows;
+    renderChartRows($('grp-'+grp),metricStatus(list.map(m=>m.sym))+rows);
   }
-  $('us-leaders').innerHTML=metricStatus(US_LEADERS.map(m=>m.sym))+leaderRows(US_LEADERS,'$');
-  $('kr-leaders').innerHTML=metricStatus(KR_LEADERS.map(m=>m.sym))+leaderRows(KR_LEADERS,'₩');
+  renderChartRows($('us-leaders'),metricStatus(US_LEADERS.map(m=>m.sym))+leaderRows(US_LEADERS,'$'));
+  renderChartRows($('kr-leaders'),metricStatus(KR_LEADERS.map(m=>m.sym))+leaderRows(KR_LEADERS,'₩'));
   renderUSMoversFromMetricCache();
   updateTicker();
   renderCryptoMetrics();
@@ -599,7 +738,7 @@ function renderCryptoMetrics(){
     const kp=(upbit.value/(btc.value*fx.price)-1)*100;
     html+=metricRow('김치프리미엄',`${kp>=0?'+':''}${kp.toFixed(2)}%`,NaN,kp<0?'역프':'',kp>=0?'up':'down');
   }else html+=metricRow('김치프리미엄','—',NaN);
-  $('grp-crypto').innerHTML=html;
+  renderChartRows($('grp-crypto'),html);
 }
 async function loadCryptoMetrics(){
   if(_cryptoMetricsLoading) return;
@@ -719,7 +858,7 @@ function saveFmpKey(){
 }
 function resetFmpKey(){ writeSaved('fmpKey',''); renderUSKeyPrompt(); }
 function renderUSKeyPrompt(){
-  $('us-gainers').innerHTML=`<div style="font-size:13px;color:var(--text);line-height:1.7;">
+  renderChartRows($('us-gainers'),`<div style="font-size:13px;color:var(--text);line-height:1.7;">
     미국 <b>S&amp;P 500 대형주</b> 급등락을 보려면 무료 키가 <b>한 번</b> 필요해요.<br>
     <a href="https://site.financialmodelingprep.com/register" target="_blank" style="color:var(--amber);">① 여기서 무료 가입 (이메일만, 카드 X)</a><br>
     ② 가입 후 나오는 <b>API Key</b> 복사<br>
@@ -728,8 +867,8 @@ function renderUSKeyPrompt(){
       <input id="fmpInput" placeholder="API 키 붙여넣기" style="flex:1;min-width:0;background:var(--panel2);border:1px solid var(--border);color:var(--text);padding:7px 9px;border-radius:6px;font-family:var(--mono);font-size:12px;">
       <button onclick="saveFmpKey()" class="refresh">저장</button>
     </div>
-  </div>`;
-  $('us-losers').innerHTML='<div style="font-size:12px;color:var(--muted);">키를 저장하면 급등·급락이 함께 표시돼요.</div>';
+  </div>`);
+  renderChartRows($('us-losers'),'<div style="font-size:12px;color:var(--muted);">키를 저장하면 급등·급락이 함께 표시돼요.</div>');
 }
 function parsePct(x){ return parseFloat(String(x).replace(/[()%+,\s]/g,'')); }
 function usPct(c){
@@ -774,12 +913,12 @@ function renderFmpRows(arr){
   return arr.slice(0,10).map((c,i)=>{
     const ch=usPct(c);
     const enName=c.name||c.symbol, koName=koUsName(enName,c.symbol);
-    return `<button class="row stock-row" data-market="US" data-symbol="${escAttr(c.symbol)}" data-name="${escAttr(koName)}" data-en-name="${escAttr(enName)}" data-price="$${escAttr(fmtPrice(c.price))}" data-change="${ch}" onclick="openStockDetailFromRow(this)">
-      <div class="name"><span class="rank">${i+1}</span>${trimName(koName,c.symbol)}<small>${trimName(enName,c.symbol)} · ${c.symbol}</small></div>
-      <div class="val">
-        <div class="price">$${fmtPrice(c.price)}</div>
-        <div class="chg ${chgClass(ch)}">${arrow(ch)} ${chgStr(ch)}</div>
-      </div></button>`;
+    return `<button class="row stock-row chart-trigger" ${chartAttrs(stockChartSymbol('US',c.symbol),koName)} data-market="US" data-symbol="${escAttr(c.symbol)}" data-name="${escAttr(koName)}" data-en-name="${escAttr(enName)}" data-price="$${escAttr(fmtPrice(c.price))}" data-change="${ch}">
+      <span class="name"><span class="rank">${i+1}</span>${escHtml(trimName(koName,c.symbol))}<small>${escHtml(trimName(enName,c.symbol))} · ${escHtml(c.symbol)}</small></span>
+      <span class="val">
+        <span class="price">$${fmtPrice(c.price)}</span>
+        <span class="chg ${chgClass(ch)}">${arrow(ch)} ${chgStr(ch)}</span>
+      </span></button>`;
   }).join('');
 }
 const US_LARGE_CAPS=[
@@ -795,12 +934,12 @@ function writeLocalJson(key,value){ try{localStorage.setItem(key,JSON.stringify(
 async function loadUSStocks(){
   const cached=readLocalJson(US_MOVER_CACHE_KEY);
   if(cached?.gainers?.length&&cached?.losers?.length){
-    $('us-gainers').innerHTML=renderFmpRows(cached.gainers);
-    $('us-losers').innerHTML=renderFmpRows(cached.losers);
+    renderChartRows($('us-gainers'),renderFmpRows(cached.gainers));
+    renderChartRows($('us-losers'),renderFmpRows(cached.losers));
   }else{
     const loading='<div class="loading">시장지표와 함께 불러오는 중…</div>';
-    $('us-gainers').innerHTML=loading;
-    $('us-losers').innerHTML=loading;
+    renderChartRows($('us-gainers'),loading);
+    renderChartRows($('us-losers'),loading);
   }
 }
 function renderUSMoversFromMetricCache(){
@@ -813,12 +952,12 @@ function renderUSMoversFromMetricCache(){
     const cached=readLocalJson(US_MOVER_CACHE_KEY);
     if(cached?.gainers?.length&&cached?.losers?.length&&(!cached.savedAt||Date.now()-cached.savedAt<7*24*HOUR)){
       const note=dataStatus('이전 순위 · 수신 '+receivedAt(cached.savedAt),true);
-      $('us-gainers').innerHTML=note+renderFmpRows(cached.gainers);
-      $('us-losers').innerHTML=note+renderFmpRows(cached.losers);
+      renderChartRows($('us-gainers'),note+renderFmpRows(cached.gainers));
+      renderChartRows($('us-losers'),note+renderFmpRows(cached.losers));
     }else{
       const msg=_metricsLoading?'<div class="loading">미국 대형주 시세 수신 중…</div>':delayedPanel('미국 대형주 시세 연결 지연','loadMetrics()');
-      $('us-gainers').innerHTML=status+msg;
-      $('us-losers').innerHTML=status+msg;
+      renderChartRows($('us-gainers'),status+msg);
+      renderChartRows($('us-losers'),status+msg);
     }
     return;
   }
@@ -826,8 +965,8 @@ function renderUSMoversFromMetricCache(){
   const lose=[...quotes].filter(q=>usPct(q)<0).sort((a,b)=>usPct(a)-usPct(b)).slice(0,10);
   const g=gain.map(q=>({...q,changesPercentage:usPct(q)}));
   const l=lose.map(q=>({...q,changesPercentage:usPct(q)}));
-  $('us-gainers').innerHTML=status+(g.length?renderFmpRows(g):'<div class="loading">수신된 종목 중 상승한 대형주가 없어요.</div>');
-  $('us-losers').innerHTML=status+(l.length?renderFmpRows(l):'<div class="loading">수신된 종목 중 하락한 대형주가 없어요.</div>');
+  renderChartRows($('us-gainers'),status+(g.length?renderFmpRows(g):'<div class="loading">수신된 종목 중 상승한 대형주가 없어요.</div>'));
+  renderChartRows($('us-losers'),status+(l.length?renderFmpRows(l):'<div class="loading">수신된 종목 중 하락한 대형주가 없어요.</div>'));
   if(quotes.length===US_LARGE_CAPS.length&&US_LARGE_CAPS.every(c=>_metricCache[c.sym]?.at>=_metricRoundStart))
     writeLocalJson(US_MOVER_CACHE_KEY,{gainers:g,losers:l,savedAt:Date.now()});
 }
@@ -870,12 +1009,12 @@ async function fetchNaverRank(pageUrl){
 }
 function renderKRRows(arr){
   return arr.map((s,i)=>{
-    return `<button class="row stock-row" data-market="KR" data-symbol="${escAttr(s.code)}" data-code="${escAttr(s.code)}" data-name="${escAttr(s.name)}" data-price="${escAttr(s.price)}" data-change="${s.ch}" onclick="openStockDetailFromRow(this)">
-    <div class="name"><span class="rank">${i+1}</span>${escHtml(s.name)}<small>${escHtml(s.market)} · 거래대금 ${formatKrTradingValue(s.tradingValue)}</small></div>
-    <div class="val">
-      <div class="price">${escHtml(s.price)}</div>
-      <div class="chg ${chgClass(s.ch)}">${arrow(s.ch)} ${chgStr(s.ch)}</div>
-    </div></button>`;
+    return `<button class="row stock-row chart-trigger" ${chartAttrs(stockChartSymbol('KR',s.code),s.name)} data-market="KR" data-symbol="${escAttr(s.code)}" data-code="${escAttr(s.code)}" data-name="${escAttr(s.name)}" data-price="${escAttr(s.price)}" data-change="${s.ch}">
+    <span class="name"><span class="rank">${i+1}</span>${escHtml(s.name)}<small>${escHtml(s.market)} · 거래대금 ${formatKrTradingValue(s.tradingValue)}</small></span>
+    <span class="val">
+      <span class="price">${escHtml(s.price)}</span>
+      <span class="chg ${chgClass(s.ch)}">${arrow(s.ch)} ${chgStr(s.ch)}</span>
+    </span></button>`;
   }).join('');
 }
 
@@ -921,7 +1060,11 @@ function closeStockDetail(){
   const modal=$('stock-modal'); if(!modal) return;
   modal.classList.remove('open'); modal.setAttribute('aria-hidden','true'); document.body.classList.remove('modal-open');
 }
-document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeStockDetail(); });
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape') return;
+  if($('stock-modal').classList.contains('open')) closeStockDetail();
+  else closeInlineChart(true);
+});
 function detailPriceHtml(stock){
   const ch=Number(stock.change);
   return `<div class="detail-price"><div><small style="color:var(--muted)">현재 표시 가격</small><br><strong>${escHtml(stock.price||'—')}</strong></div><span class="${chgClass(ch)}">${isNaN(ch)?'—':`${arrow(ch)} ${chgStr(ch)}`}</span></div>`;
@@ -988,7 +1131,7 @@ function renderUsStockDetail(stock,profile,news){
   const yahoo=`https://finance.yahoo.com/quote/${encodeURIComponent(sym)}/`, googleNews=`https://news.google.com/search?q=${encodeURIComponent(stock.name+' '+sym+' stock')}&hl=ko&gl=KR&ceid=KR%3Ako`;
   const newsHtml=news?.length?detailNewsHtml(news):`<a class="detail-news" href="${googleNews}" target="_blank" rel="noopener"><strong>Google 뉴스에서 ${escHtml(sym)} 최신 기사 바로 보기 ↗</strong><small>자동 기사 목록이 없어도 검색 결과는 바로 열립니다.</small></a>`;
   const risk=Math.abs(ch)>=20?`<div class="detail-risk"><b>급등락 주의</b> 하루 변동률이 ${escHtml(chgStr(ch))}입니다. 거래정지·증자·합병·저유동성 종목 여부를 공시에서 확인하세요.</div>`:'';
-  $('stock-detail').innerHTML=`<div class="detail-kicker">미국 주식</div><h2 id="stock-detail-title" class="detail-title">${escHtml(stock.name)}</h2><div class="detail-symbol">${escHtml(stock.enName||profile?.companyName||'')} · ${escHtml(sym)}</div>${detailPriceHtml(stock)}${risk}<div class="detail-meta"><div><small>섹터</small><strong>${escHtml(sector)}</strong></div><div><small>산업</small><strong>${escHtml(industry)}</strong></div><div><small>시가총액</small><strong><a href="${yahoo}" target="_blank" rel="noopener" style="color:inherit">${escHtml(capText)}</a></strong></div><div><small>거래소</small><strong>${escHtml(exchange)}</strong></div><div><small>소재 국가</small><strong>${escHtml(country)}</strong></div><div><small>대표자</small><strong>${escHtml(ceo)}</strong></div></div><p class="detail-description">${escHtml(intro)}</p><h3 class="detail-section-title">최근 관련 뉴스</h3>${newsHtml}<div class="detail-actions"><a class="detail-action" href="${tvUrl(sym)}" target="_blank" rel="noopener">TradingView 차트 ↗</a><a class="detail-action" href="${yahoo}" target="_blank" rel="noopener">Yahoo 상세정보 ↗</a><a class="detail-action" href="${googleNews}" target="_blank" rel="noopener">최신 뉴스 ↗</a><a class="detail-action" href="https://www.sec.gov/edgar/search/#/q=${encodeURIComponent(sym)}" target="_blank" rel="noopener">SEC 공시 ↗</a>${website?`<a class="detail-action" href="${escAttr(website)}" target="_blank" rel="noopener">회사 홈페이지 ↗</a>`:''}</div>`;
+  $('stock-detail').innerHTML=`<div class="detail-kicker">미국 주식</div><h2 id="stock-detail-title" class="detail-title">${escHtml(stock.name)}</h2><div class="detail-symbol">${escHtml(stock.enName||profile?.companyName||'')} · ${escHtml(sym)}</div>${detailPriceHtml(stock)}${risk}<div class="detail-meta"><div><small>섹터</small><strong>${escHtml(sector)}</strong></div><div><small>산업</small><strong>${escHtml(industry)}</strong></div><div><small>시가총액</small><strong><a href="${yahoo}" target="_blank" rel="noopener" style="color:inherit">${escHtml(capText)}</a></strong></div><div><small>거래소</small><strong>${escHtml(exchange)}</strong></div><div><small>소재 국가</small><strong>${escHtml(country)}</strong></div><div><small>대표자</small><strong>${escHtml(ceo)}</strong></div></div><p class="detail-description">${escHtml(intro)}</p><h3 class="detail-section-title">최근 관련 뉴스</h3>${newsHtml}<div class="detail-actions"><a class="detail-action" href="${yahoo}" target="_blank" rel="noopener">Yahoo 상세정보 ↗</a><a class="detail-action" href="${googleNews}" target="_blank" rel="noopener">최신 뉴스 ↗</a><a class="detail-action" href="https://www.sec.gov/edgar/search/#/q=${encodeURIComponent(sym)}" target="_blank" rel="noopener">SEC 공시 ↗</a>${website?`<a class="detail-action" href="${escAttr(website)}" target="_blank" rel="noopener">회사 홈페이지 ↗</a>`:''}</div>`;
 }
 async function loadUsStockDetail(stock){
   const apiKey=getFmpKey(), sym=String(stock.symbol||'').replace(/\.(KS|KQ)$/,''), detailKey=`US:${stock.code||stock.symbol}`;
@@ -1058,7 +1201,7 @@ function renderKrStockDetail(stock){
   const naverFinance=`https://finance.naver.com/item/main.naver?code=${encodeURIComponent(code)}`, dart=`https://dart.fss.or.kr/dsab007/main.do?option=corp&keyword=${encodeURIComponent(name)}`;
   const newsUrl=`https://search.naver.com/search.naver?where=news&query=${encodeURIComponent(name)}`;
   const risk=Math.abs(ch)>=20?`<div class="detail-risk"><b>급등락 주의</b> 하루 변동률이 ${escHtml(chgStr(ch))}입니다. 투자경고·거래정지·유상증자·최대주주 변경 여부를 공시에서 확인하세요.</div>`:'';
-  $('stock-detail').innerHTML=`<div class="detail-kicker">국내 주식</div><h2 id="stock-detail-title" class="detail-title">${escHtml(name)}</h2><div class="detail-symbol">종목코드 ${escHtml(code)}</div>${detailPriceHtml(stock)}${risk}<p class="detail-description">${escHtml(intro)}</p><div class="detail-actions"><a class="detail-action" href="${tvUrl('KRX:'+code)}" target="_blank" rel="noopener">TradingView 차트 ↗</a><a class="detail-action" href="${naverFinance}" target="_blank" rel="noopener">네이버 기업현황 ↗</a><a class="detail-action" href="${dart}" target="_blank" rel="noopener">DART 공시 ↗</a><a class="detail-action" href="${newsUrl}" target="_blank" rel="noopener">최신 뉴스 ↗</a></div>`;
+  $('stock-detail').innerHTML=`<div class="detail-kicker">국내 주식</div><h2 id="stock-detail-title" class="detail-title">${escHtml(name)}</h2><div class="detail-symbol">종목코드 ${escHtml(code)}</div>${detailPriceHtml(stock)}${risk}<p class="detail-description">${escHtml(intro)}</p><div class="detail-actions"><a class="detail-action" href="${naverFinance}" target="_blank" rel="noopener">네이버 기업현황 ↗</a><a class="detail-action" href="${dart}" target="_blank" rel="noopener">DART 공시 ↗</a><a class="detail-action" href="${newsUrl}" target="_blank" rel="noopener">최신 뉴스 ↗</a></div>`;
 }
 async function loadKrStockDetail(stock){
   renderKrStockDetail(stock);
@@ -1094,11 +1237,11 @@ function renderKRSides(){
     const el=$(side==='gain'?'kr-gainers':'kr-losers');
     if(rec.length){
       const note=dataStatus('코스피·코스닥 '+fresh+'/2 갱신 · 최근 '+receivedAt(Math.max(...rec.map(x=>x.at)))+(fresh<rec.length?' · 이전 값 포함':'')+' · 거래대금 실제값',fresh<2);
-      el.innerHTML=note+(arr.length?renderKRRows(arr):'<div class="loading">수신된 시장에 조건을 충족한 종목이 없어요.</div>');
+      renderChartRows(el,note+(arr.length?renderKRRows(arr):'<div class="loading">수신된 시장에 조건을 충족한 종목이 없어요.</div>'));
     }else if(Array.isArray(legacyRanks[side])&&legacyRanks[side].length){
-      el.innerHTML=dataStatus('이전 저장 순위 · 수신 시각 미상',true)+renderKRRows(legacyRanks[side].slice(0,10));
+      renderChartRows(el,dataStatus('이전 저장 순위 · 수신 시각 미상',true)+renderKRRows(legacyRanks[side].slice(0,10)));
     }else{
-      el.innerHTML=_krLoading?'<div class="loading">국내 주식 순위 연결 중…</div>':krRankError(specs[0].link);
+      renderChartRows(el,_krLoading?'<div class="loading">국내 주식 순위 연결 중…</div>':krRankError(specs[0].link));
     }
   }
 }
