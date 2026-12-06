@@ -1003,11 +1003,12 @@ async function loadKRStocks(){
   }
 }
 
-/* ---------- 경제 지표 캘린더 (ForexFactory: 일정·예상·이전, 클릭 시 실제결과) ---------- */
+/* ---------- 경제 지표 캘린더 ---------- */
 const EV_KO=[
   ['Core CPI','근원 CPI'],['CPI','소비자물가 CPI'],['Core PCE','근원 PCE'],['PCE','PCE 물가'],
   ['Non-Farm Employment','비농업 고용'],['Nonfarm','비농업 고용'],['ADP','ADP 민간고용'],
   ['Unemployment Rate','실업률'],['Unemployment Claims','실업수당청구'],['Average Hourly','시간당 평균임금'],
+  ['FOMC Rate Decision','FOMC 금리결정'],['Fed Interest Rate Decision','FOMC 금리결정'],
   ['Federal Funds Rate','FOMC 금리결정'],['FOMC Statement','FOMC 성명'],
   ['FOMC Economic Projections','FOMC 경제전망'],['FOMC Meeting Minutes','FOMC 의사록'],
   ['FOMC Press Conference','FOMC 기자회견'],['FOMC Member','연준 위원 연설'],['FOMC','FOMC'],
@@ -1021,102 +1022,375 @@ const EV_KO=[
   ['Trade Balance','무역수지'],['Housing Starts','주택착공'],['Flash Manufacturing PMI','제조업 PMI(속보)'],
   ['Flash Services PMI','서비스 PMI(속보)'],
 ];
-function evKo(name){ if(!name) return ''; for(const [en,ko] of EV_KO){ if(name.includes(en)) return ko; } return name; }
-const CAL_CACHE_KEY='marketDeskCalendarV1';
-const CAL_ATTEMPT_KEY='marketDeskCalendarAttemptV1';
-// One-time pause after the provider explicitly rate-limited the old build.
-// The provider recommends a five-minute minimum pause and updates once hourly.
-const CAL_PROVIDER_COOLDOWN_UNTIL=Date.parse('2026-11-27T06:15:00+09:00');
-const calSaved=readTimed(CAL_CACHE_KEY,48*HOUR);
-let _calCache=calSaved?.data||null,_calAt=calSaved?.at||0,_calLoading=false,_calLastOK=!!calSaved&&!(readLocalJson(CAL_ATTEMPT_KEY)?.failures>0),_calTimer=null;
+const CAL_LIVE_KEY='marketDeskCalendarResultsV1';
+const CAL_ATTEMPT_KEY='marketDeskCalendarResultsAttemptV1';
+const CAL_ORIGINAL='https://kr.tradingview.com/economic-calendar/';
+const CAL_BIQUOTE='https://biquote.io/api/calendar';
+const CAL_MINUTE=60*1000;
+const CAL_REFRESH=5*CAL_MINUTE;
+const CAL_WEEK=7*24*HOUR;
+const CAL_COUNTRIES={US:'USD',EU:'EUR',KR:'KRW'};
+const CAL_LABELS={USD:'미국',EUR:'유럽',KRW:'한국'};
+const liveCalendar=readTimed(CAL_LIVE_KEY,48*HOUR);
+const savedSchedule=readTimed('marketDeskCalendarV1',48*HOUR);
+let _calCache=liveCalendar?.data||savedSchedule?.data||[];
+let _calAt=liveCalendar?.at||savedSchedule?.at||0;
+let _calSource=liveCalendar?'biquote':_calAt?'Forex Factory':'';
+let _calLoading=false,_calTimer=null,_calNextAt=0,_calView='all';
+let _calLastOK=!!liveCalendar&&!readLocalJson(CAL_ATTEMPT_KEY)?.failed;
+
+function calendarValue(value,format){
+  if(typeof value!=='number'||!Number.isFinite(value)) return '';
+  const digits=Number.isInteger(format.digits)?Math.min(6,Math.max(0,format.digits)):null;
+  const number=value.toLocaleString('en-US',{minimumFractionDigits:digits??0,maximumFractionDigits:digits??6});
+  if(format.unit==='percent') return number+'%';
+  const scale={thousands:'K',millions:'M',billions:'B',trillions:'T'}[format.multiplier]||'';
+  const unit=String(format.unit||'').toLowerCase();
+  const currency=['usd','eur','krw'].includes(unit)?unit.toUpperCase():unit==='currency'&&/^[A-Z]{3}$/.test(format.currency)?format.currency:'';
+  const suffix=currency||{barrel:'배럴',cubicfeet:'ft³',hour:'시간',rig:'기'}[unit]||'';
+  return number+scale+(suffix?' '+suffix:'');
+}
+function calendarSourceUrl(url){
+  try{
+    const link=new URL(url);
+    if(link.protocol==='https:'&&!link.username&&!link.password) return link.href;
+  }catch(e){}
+  return CAL_ORIGINAL;
+}
+function normalizeCalendar(rows){
+  if(!Array.isArray(rows)) throw new Error('invalid calendar response');
+  const events=[];
+  for(const row of rows){
+    if(!row||!Object.hasOwn(CAL_COUNTRIES,row.countryCode)||typeof row.name!=='string'||!row.name.trim()||!Number.isFinite(Date.parse(row.time))) continue;
+    events.push({
+      id:typeof row.id==='string'?row.id:'',title:row.name.trim(),date:row.time,
+      country:CAL_COUNTRIES[row.countryCode],impact:row.importance,type:row.type,timeMode:row.timeMode,
+      actual:calendarValue(row.actual,row),forecast:calendarValue(row.forecast,row),
+      previous:calendarValue(row.previous,row),revisedPrevious:calendarValue(row.revisedPrevious,row),
+      link:calendarSourceUrl(row.sourceUrl)
+    });
+  }
+  if(rows.length&&!events.length) throw new Error('invalid calendar events');
+  return events;
+}
 function calendarGate(){
-  const q=readLocalJson(CAL_ATTEMPT_KEY)||{};
-  const next=Math.max(CAL_PROVIDER_COOLDOWN_UNTIL,Number.isFinite(q.nextAt)?q.nextAt:0,_calAt?_calAt+HOUR:0);
-  return {next,failures:Number.isInteger(q.failures)?Math.max(0,q.failures):0};
+  const saved=readLocalJson(CAL_ATTEMPT_KEY)?.nextAt;
+  return Math.max(_calNextAt,Number.isFinite(saved)?saved:0);
 }
 function scheduleCalendar(){
   clearTimeout(_calTimer);
-  const wait=Math.max(1000,calendarGate().next-Date.now());
-  _calTimer=setTimeout(loadCalendar,wait);
+  _calTimer=setTimeout(loadCalendar,Math.max(1000,calendarGate()-Date.now()));
 }
 function calendarLinks(){
-  return '<div class="calendar-links"><a class="detail-action" href="https://www.forexfactory.com/calendar" target="_blank" rel="noopener">Forex Factory 원본 ↗</a><a class="detail-action" href="https://kr.tradingview.com/economic-calendar/" target="_blank" rel="noopener">TradingView 경제 캘린더 ↗</a></div>';
+  return '<div class="calendar-links"><a class="detail-action" href="https://api.biquote.io/docs/" target="_blank" rel="noopener">발표 데이터 · biquote ↗</a><a class="detail-action" href="'+CAL_ORIGINAL+'" target="_blank" rel="noopener">TradingView 경제 캘린더 ↗</a></div>';
+}
+function setCalendarView(view){
+  if(!['all','released','upcoming'].includes(view)) return;
+  _calView=view;
+  for(const button of document.querySelectorAll('[data-cal-view]')){
+    const active=button.dataset.calView===view;
+    button.classList.toggle('active',active);
+    button.setAttribute('aria-pressed',String(active));
+  }
+  showCalendar();
 }
 function showCalendar(){
-  const next=calendarGate().next;
-  const hint=next>Date.now()?' · 다음 자동 확인 '+receivedAt(next):'';
-  if(_calCache&&Date.now()-_calAt<=48*HOUR){
-    renderCalendar(_calCache);
-    $('calendar').insertAdjacentHTML('afterbegin',dataStatus((_calLastOK?'마지막 수신 ':_calLoading?'이전 일정 · 갱신 중 · 수신 ':'이전 일정 · 연결 지연 · 수신 ')+receivedAt(_calAt)+hint,!_calLastOK));
-    if(!_calLastOK)$('calendar').insertAdjacentHTML('beforeend',calendarLinks());
+  const next=calendarGate();
+  const hint=next>Date.now()?' · 다음 갱신 '+receivedAt(next):'';
+  if(_calAt&&Date.now()-_calAt<=48*HOUR){
+    const state=_calLoading?'갱신 중':_calLastOK?'수신':'이전 수신 · 갱신 지연';
+    $('calendar').innerHTML=dataStatus(`${_calSource} · ${state} ${receivedAt(_calAt)}${hint}`,!_calLastOK&&!_calLoading)+renderCalendar(_calCache)+calendarLinks();
   }else{
-    $('calendar').innerHTML=_calLoading?'<div class="loading">경제 캘린더 연결 중…</div>':dataStatus('공급원 요청 제한 · 자동 재확인 대기'+hint,true)+'<div class="loading">일정이 필요하면 아래 공식 캘린더에서 확인할 수 있어요.</div>'+calendarLinks();
+    const status=_calLoading?'경제 지표와 발표값 불러오는 중…':'경제 지표 연결 지연'+hint;
+    $('calendar').innerHTML=dataStatus(status,!_calLoading)+calendarLinks();
   }
 }
 async function loadCalendar(){
-  if(_calLoading)return;
-  const gate=calendarGate(),now=Date.now();
-  if(now<gate.next){showCalendar();scheduleCalendar();return;}
-  _calLoading=true;_calLastOK=false;showCalendar();
-  // The export updates only hourly. Make exactly one request through the
-  // configured personal route (or direct), never race public proxies.
-  writeLocalJson(CAL_ATTEMPT_KEY,{nextAt:now+HOUR,failures:gate.failures});
-  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),6500);
-  const src='https://nfs.faireconomy.media/ff_calendar_thisweek.json',my=getProxyBase();
+  if(_calLoading) return;
+  const now=Date.now();
+  if(now<calendarGate()){showCalendar();scheduleCalendar();return;}
+  _calLoading=true;
+  _calNextAt=now+CAL_REFRESH;
+  writeLocalJson(CAL_ATTEMPT_KEY,{nextAt:_calNextAt,failed:!_calLastOK});
+  showCalendar();
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),6500);
+  const url=new URL(CAL_BIQUOTE);
+  url.search=new URLSearchParams({
+    countries:'US,EU,KR',from:new Date(now-CAL_WEEK).toISOString().slice(0,10),
+    to:new Date(now+CAL_WEEK+24*HOUR).toISOString().slice(0,10),limit:'500'
+  }).toString();
   try{
-    const r=await fetch(my?my+'/?url='+encodeURIComponent(src):src,{signal:controller.signal,credentials:'omit'});
-    if(!r.ok)throw new Error('calendar HTTP '+r.status);
-    const rows=await r.json();
-    if(!Array.isArray(rows)||!rows.length||!rows.some(e=>e&&e.date&&e.title&&e.country))throw new Error('invalid calendar');
-    _calCache=rows;_calAt=Date.now();_calLastOK=true;
-    writeTimed(CAL_CACHE_KEY,rows,_calAt);
-    writeLocalJson(CAL_ATTEMPT_KEY,{nextAt:_calAt+HOUR,failures:0});
+    const response=await fetch(url,{signal:controller.signal,credentials:'omit',cache:'no-store'});
+    if(!response.ok){
+      const retry=response.headers.get('Retry-After');
+      const time=Number(retry);
+      if(retry) _calNextAt=Math.max(_calNextAt,Number.isFinite(time)?Date.now()+time*1000:Date.parse(retry)||0);
+      throw new Error('calendar HTTP '+response.status);
+    }
+    const events=normalizeCalendar(await response.json());
+    if(!events.length&&_calCache.length) throw new Error('calendar returned no events');
+    _calCache=events;_calAt=Date.now();_calLastOK=true;_calSource='biquote';
+    writeTimed(CAL_LIVE_KEY,events,_calAt);
   }catch(e){
-    const failures=gate.failures+1;
-    const delay=failures===1?10*60*1000:failures===2?30*60*1000:HOUR;
-    writeLocalJson(CAL_ATTEMPT_KEY,{nextAt:Date.now()+delay,failures});
+    _calLastOK=false;
   }finally{
-    clearTimeout(timer);_calLoading=false;showCalendar();scheduleCalendar();
+    clearTimeout(timer);
+    _calLoading=false;
+    writeLocalJson(CAL_ATTEMPT_KEY,{nextAt:_calNextAt,failed:!_calLastOK});
+    showCalendar();scheduleCalendar();
   }
 }
-function renderCalendar(src){
-  const nowMs=Date.now();
-  const CUR={USD:'미국',EUR:'유럽',KRW:'한국',GBP:'영국',JPY:'일본'};
-  const ev=src.filter(e=>{
-    if(!['USD','EUR','KRW'].includes(e.country)) return false;
-    const high=String(e.impact||'').toLowerCase()==='high';
-    const wl=EV_KO.some(([en])=>e.title&&e.title.includes(en));
-    return high||wl;
-  }).map(e=>({...e, ts:new Date(e.date).getTime()}))
-    .filter(e=> !isNaN(e.ts) && e.ts > nowMs-18*36e5)
-    .sort((a,b)=>a.ts-b.ts);
+function calendarHasValue(value){
+  return (typeof value==='number'&&Number.isFinite(value))||
+    (typeof value==='string'&&value.trim()!==''&&!/^(?:[-—–]+|n\/a|na|null)$/i.test(value.trim()));
+}
+function calendarRows(src,now,view){
   const seen=new Set();
-  const dedup=ev.filter(e=>{ const k=e.ts+'|'+e.country+'|'+evKo(e.title); if(seen.has(k)) return false; seen.add(k); return true; }).slice(0,24);
-  if(!dedup.length){ $('calendar').innerHTML='<div class="loading">예정된 주요 지표가 없어요.</div>'; return; }
-  const p=n=>String(n).padStart(2,'0');
-  $('calendar').innerHTML=dedup.map(e=>{
-    const dt=new Date(e.ts+9*HOUR); // KST even when the visitor runs a different timezone.
-    const when=`${p(dt.getUTCMonth()+1)}/${p(dt.getUTCDate())} ${p(dt.getUTCHours())}:${p(dt.getUTCMinutes())}`;
-    const has=v=>v!=null&&v!=='';
-    const past=e.ts<=nowMs;
-    const released=past&&has(e.actual);
-    const state=released?'released':past?'awaiting':'upcoming';
-    const status=released?'발표 완료':past?'결과 확인 중':'발표 예정';
+  const events=[];
+  for(const e of src){
+    if(!e||!Object.hasOwn(CAL_LABELS,e.country)||typeof e.title!=='string'||e.type==='holiday') continue;
+    const ts=Date.parse(e.date);
+    if(!Number.isFinite(ts)||ts<now-CAL_WEEK||ts>now+CAL_WEEK) continue;
+    const past=ts<=now;
+    const released=past&&calendarHasValue(e.actual);
     const impact=String(e.impact||'low').toLowerCase();
-    const starCount=impact==='high'?3:impact==='medium'?2:1;
-    const stars='★'.repeat(starCount)+'☆'.repeat(3-starCount);
-    const extra=[];
-    if(released) extra.push(`<span class="cal-actual">실제 ${escHtml(e.actual)}</span>`);
-    else if(past) extra.push('<span class="cal-wait">결과 확인 중</span>');
-    if(has(e.forecast)) extra.push(`<span class="cal-forecast">예상 ${escHtml(e.forecast)}</span>`);
-    if(has(e.previous)) extra.push(`<span class="cal-previous">이전 ${escHtml(e.previous)}</span>`);
-    const vals=extra.length?extra.join(' · '):'<span class="cal-forecast">예정</span>';
-    return `<a class="cal-row ${state}" href="https://www.forexfactory.com/calendar" target="_blank" rel="noopener">
-      <span class="cal-date">${when}</span>
-      <span class="cal-ctry">${CUR[e.country]||e.country}</span>
-      <span class="cal-impact ${impact}" title="중요도 ${starCount}/3">${stars}</span>
-      <span class="cal-event">${evKo(e.title)} <span class="cal-status">${status} ↗</span></span>
-      <span class="cal-vals">${vals}</span>
+    const important=impact==='high'||(e.type==='indicator'&&(impact==='medium'||e.country==='KRW'))||EV_KO.some(([en])=>e.title.toLowerCase().includes(en.toLowerCase()));
+    if(!important) continue;
+    const key=JSON.stringify([e.country,ts,e.title.toLowerCase()]);
+    if(seen.has(key)) continue;
+    seen.add(key);
+    events.push({...e,ts,past,released,level:impact==='high'?3:impact==='medium'?2:1});
+  }
+  const past=events.filter(e=>e.past).sort((a,b)=>b.ts-a.ts||b.level-a.level);
+  const upcoming=events.filter(e=>!e.past).sort((a,b)=>a.ts-b.ts||b.level-a.level);
+  if(view==='released') return past.filter(e=>e.released);
+  if(view==='upcoming') return upcoming;
+  // Prioritize confirmed readings so older releases remain visible beside the schedule.
+  const recent=past.filter(e=>e.released).slice(0,8);
+  const pending=past.filter(e=>!e.released&&e.ts>=now-18*HOUR).slice(0,4);
+  return [...recent,...pending].sort((a,b)=>b.ts-a.ts||b.level-a.level).concat(upcoming.slice(0,16));
+}
+const CALENDAR_NAMES_KO=new Map(Object.entries({
+  'cpi':'소비자물가지수 (CPI)',
+  'core cpi':'근원 소비자물가지수 (CPI)',
+  'cpi excl. energy and unprocessed food':'에너지·미가공식품 제외 소비자물가지수',
+  'cleveland fed median cpi':'클리블랜드 연은 중위 소비자물가지수',
+  'inflation rate':'물가상승률',
+  'ppi':'생산자물가지수 (PPI)',
+  'core ppi':'근원 생산자물가지수 (PPI)',
+  'pce':'개인소비지출 물가지수 (PCE)',
+  'pce price index':'개인소비지출 물가지수 (PCE)',
+  'core pce':'근원 개인소비지출 물가지수 (PCE)',
+  'core pce price index':'근원 개인소비지출 물가지수 (PCE)',
+  'personal income':'개인소득',
+  'personal spending':'개인소비지출',
+  'gdp':'국내총생산 (GDP)',
+  'advance gdp':'국내총생산 속보치 (GDP)',
+  'prelim gdp':'국내총생산 잠정치 (GDP)',
+  'final gdp':'국내총생산 확정치 (GDP)',
+  'gdp price index':'국내총생산 물가지수',
+  'nonfarm payrolls':'비농업 고용',
+  'non-farm employment change':'비농업 고용 증감',
+  'nonfarm employment change':'비농업 고용 증감',
+  'private nonfarm payrolls':'민간 비농업 고용',
+  'adp nonfarm employment change':'ADP 민간고용 증감',
+  'adp employment change':'ADP 민간고용 증감',
+  'manufacturing payrolls':'제조업 고용',
+  'government payrolls':'정부 부문 고용',
+  'nonfarm productivity':'비농업 노동생산성',
+  'unit labor costs':'단위노동비용',
+  'participation rate':'경제활동참가율',
+  'employment change':'고용 증감',
+  'employment level':'취업자 수',
+  'unemployment rate':'실업률',
+  'u6 unemployment rate':'광의실업률 (U-6)',
+  'initial jobless claims':'신규 실업수당 청구 건수',
+  'unemployment claims':'신규 실업수당 청구 건수',
+  'continuing jobless claims':'계속 실업수당 청구 건수',
+  'average hourly earnings':'평균 시간당 임금',
+  'average weekly hours':'주당 평균 근로시간',
+  'real earnings':'실질임금',
+  'jolts job openings':'구인 건수 (JOLTS)',
+  'cb employment trends index':'콘퍼런스보드 고용동향지수',
+  'cb consumer confidence':'콘퍼런스보드 소비자신뢰지수',
+  'consumer confidence':'소비자신뢰지수',
+  'michigan consumer sentiment':'미시간대 소비자심리지수',
+  'michigan consumer expectations':'미시간대 소비자기대지수',
+  'michigan current conditions':'미시간대 현재 경기여건지수',
+  'michigan inflation expectations':'미시간대 기대인플레이션',
+  'michigan 5-year inflation expectations':'미시간대 5년 기대인플레이션',
+  'uom consumer sentiment':'미시간대 소비자심리지수',
+  'uom inflation expectations':'미시간대 기대인플레이션',
+  'nfib small business optimism':'전미자영업연맹 소기업 낙관지수 (NFIB)',
+  'sentix investor confidence':'센틱스 투자자신뢰지수',
+  'current account':'경상수지',
+  'trade balance':'무역수지',
+  'exports':'수출',
+  'imports':'수입',
+  'export price index':'수출물가지수',
+  'import price index':'수입물가지수',
+  'foreign exchange reserves':'외환보유액',
+  'federal budget balance':'미국 연방정부 재정수지',
+  'fed consumer credit':'미 연준 소비자신용',
+  'construction spending':'건설지출',
+  'factory orders':'공장수주',
+  'factory orders excl. transportation':'운송장비 제외 공장수주',
+  'nondefense capital goods shipments excl. aircraft':'항공기 제외 비방위 자본재 출하',
+  'industrial production':'산업생산',
+  'retail sales':'소매판매',
+  'core retail sales':'근원 소매판매',
+  'wholesale inventories':'도매재고',
+  'wholesale sales':'도매판매',
+  'durable goods orders':'내구재 주문',
+  'core durable goods orders':'근원 내구재 주문',
+  'existing home sales':'기존주택 판매',
+  'new home sales':'신규주택 판매',
+  'pending home sales':'잠정주택 판매',
+  'housing starts':'주택착공',
+  'building permits':'건축허가',
+  's&p global manufacturing pmi':'S&P 글로벌 제조업 PMI',
+  's&p global services pmi':'S&P 글로벌 서비스업 PMI',
+  's&p global composite pmi':'S&P 글로벌 종합 PMI',
+  's&p global construction pmi':'S&P 글로벌 건설업 PMI',
+  'manufacturing pmi':'제조업 PMI',
+  'services pmi':'서비스업 PMI',
+  'composite pmi':'종합 PMI',
+  'ism manufacturing pmi':'ISM 제조업 PMI',
+  'ism manufacturing employment':'ISM 제조업 고용지수',
+  'ism manufacturing new orders':'ISM 제조업 신규주문지수',
+  'ism manufacturing prices paid':'ISM 제조업 지불가격지수',
+  'ism non-manufacturing pmi':'ISM 비제조업 PMI',
+  'ism non-manufacturing business activity':'ISM 비제조업 기업활동지수',
+  'ism non-manufacturing employment':'ISM 비제조업 고용지수',
+  'ism non-manufacturing new orders':'ISM 비제조업 신규주문지수',
+  'ism non-manufacturing prices paid':'ISM 비제조업 지불가격지수',
+  'dallas fed services business activity':'댈러스 연은 서비스업 경기활동지수',
+  'dallas fed services revenues':'댈러스 연은 서비스업 매출지수',
+  'fomc rate decision':'FOMC 금리결정',
+  'fed interest rate decision':'FOMC 금리결정',
+  'federal funds rate':'연방기금금리',
+  'fomc statement':'FOMC 성명',
+  'fomc economic projections':'FOMC 경제전망',
+  'fomc meeting minutes':'FOMC 의사록',
+  'fomc press conference':'FOMC 기자회견',
+  'main refinancing rate':'ECB 기준금리',
+  'ecb interest rate decision':'ECB 기준금리 결정',
+  'ecb press conference':'ECB 기자회견',
+  'monetary policy statement':'통화정책 성명',
+  'eurogroup meeting':'유로존 재무장관 회의',
+  'eia crude oil stocks change':'EIA 원유 재고 증감',
+  'eia crude oil imports change':'EIA 원유 수입량 증감',
+  'eia cushing crude oil stocks change':'EIA 쿠싱 원유 재고 증감',
+  'eia natural gas storage change':'EIA 천연가스 재고 증감',
+  'eia gasoline stocks change':'EIA 휘발유 재고 증감',
+  'eia gasoline production change':'EIA 휘발유 생산량 증감',
+  'eia distillates stocks change':'EIA 중간유분 재고 증감',
+  'eia distillate fuel production change':'EIA 중간유분 연료 생산량 증감',
+  'eia heating oil stocks change':'EIA 난방유 재고 증감',
+  'eia refinery crude oil daily inputs change':'EIA 정유시설 일일 원유 투입량 증감',
+  'eia refinery utilization rate change':'EIA 정유시설 가동률 증감',
+  'eia short-term energy outlook':'EIA 단기 에너지 전망',
+  'baker hughes us oil rig count':'베이커휴즈 미국 석유 시추기 수',
+  'baker hughes us total rig count':'베이커휴즈 미국 전체 시추기 수',
+  'wasde report':'세계 농산물 수급 전망 (WASDE)'
+}));
+
+const CALENDAR_INSTRUMENTS_KO=new Map(Object.entries({
+  aluminium:'알루미늄',aluminum:'알루미늄',copper:'구리',corn:'옥수수',
+  'crude oil':'원유',eur:'유로화',gold:'금','nasdaq 100':'나스닥 100',
+  'natural gas':'천연가스','s&p 500':'S&P 500',silver:'은',soybeans:'대두',wheat:'밀',
+  aud:'호주 달러',cad:'캐나다 달러',chf:'스위스 프랑',gbp:'영국 파운드',
+  jpy:'일본 엔화',nzd:'뉴질랜드 달러',btc:'비트코인',bitcoin:'비트코인'
+}));
+
+const CALENDAR_SPEAKERS_KO=new Map(Object.entries({
+  lagarde:'라가르드',lane:'레인',schnabel:'슈나벨',elderson:'엘더슨',tuominen:'투오미넨',
+  'hernandez de cos':'에르난데스 데 코스','de guindos':'데 귄도스',
+  powell:'파월',bowman:'보먼',cook:'쿡',waller:'월러',williams:'윌리엄스',
+  jefferson:'제퍼슨',barr:'바',daly:'데일리',bostic:'보스틱',goolsbee:'굴스비',
+  kashkari:'카시카리',collins:'콜린스',musalem:'무살렘',schmid:'슈미드',hammack:'해맥'
+}));
+
+const CALENDAR_PERIODS_KO=new Map(Object.entries({
+  'm/m':'전월비',mom:'전월비','q/q':'전분기비',qoq:'전분기비',
+  'y/y':'전년비',yoy:'전년비','w/w':'전주비',wow:'전주비'
+}));
+
+function translateCalendarName(name){
+  const key=name.toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu,'');
+  const translated=CALENDAR_NAMES_KO.get(key);
+  if(translated) return translated;
+
+  const position=name.match(/^CFTC (.+?) Non-Commercial Net Positions$/i);
+  if(position){
+    const instrument=CALENDAR_INSTRUMENTS_KO.get(position[1].toLowerCase())||position[1];
+    return 'CFTC '+instrument+' 비상업 순포지션';
+  }
+
+  const auction=name.match(/^(\d+)[ -](week|month|year) (bill|note|bond)(?: auction)?$/i);
+  if(auction){
+    const term={week:'주',month:'개월',year:'년'}[auction[2].toLowerCase()];
+    return auction[1]+term+'물 '+(auction[3].toLowerCase()==='bill'?'단기국채':'국채')+' 입찰';
+  }
+
+  const speech=name.match(/^(ECB|Fed|FOMC) (President(?:-Designate)?|Executive Board Member|Supervisory Board Member|Chair(?:man)?|Governor|Member) (.+?) (?:Speech|Speaks)$/i);
+  if(speech){
+    const body=speech[1].toLowerCase()==='ecb'?'ECB':'미 연준';
+    const roles={president:'총재','president-designate':'차기 총재',
+      'executive board member':'집행이사','supervisory board member':'감독위원',
+      chair:'의장',chairman:'의장',governor:'이사',member:'위원'};
+    const personKey=speech[3].toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu,'');
+    const person=CALENDAR_SPEAKERS_KO.get(personKey)||speech[3];
+    return body+' '+person+' '+roles[speech[2].toLowerCase()]+' 연설';
+  }
+  return '';
+}
+
+function calendarTitle(title){
+  let name=title.trim().replace(/\s+/g,' ');
+  const period=name.match(/\s+(m\/m|mom|q\/q|qoq|y\/y|yoy|w\/w|wow)$/i);
+  if(period) name=name.slice(0,period.index);
+  const unadjusted=/\s+(?:n\.?s\.?a\.?|not seasonally adjusted)$/i;
+  const isUnadjusted=unadjusted.test(name);
+  if(isUnadjusted) name=name.replace(unadjusted,'');
+
+  let phase='';
+  const staged=name.match(/^(flash|prelim(?:inary)?|final|advance) (.+)$/i);
+  let translated=translateCalendarName(name);
+  if(!translated&&staged){
+    translated=translateCalendarName(staged[2]);
+    if(translated) phase={flash:'속보치',prelim:'잠정치',preliminary:'잠정치',final:'확정치',advance:'속보치'}[staged[1].toLowerCase()];
+  }
+  if(!translated) translated=name;
+  return [translated,phase,isUnadjusted?'비계절조정':'',period?CALENDAR_PERIODS_KO.get(period[1].toLowerCase()):''].filter(Boolean).join(' ');
+}
+function renderCalendar(src){
+  const rows=calendarRows(src,Date.now(),_calView);
+  if(!rows.length){
+    const message=_calView==='released'?'최근 7일간 수신된 발표값이 없어요.':_calView==='upcoming'?'예정된 주요 지표가 없어요.':'표시할 주요 일정이 없어요.';
+    return '<div class="loading">'+message+'</div>';
+  }
+  const p=n=>String(n).padStart(2,'0');
+  return rows.map(e=>{
+    const dt=new Date(e.ts+9*HOUR);
+    const day=`${p(dt.getUTCMonth()+1)}/${p(dt.getUTCDate())}`;
+    const clock=e.timeMode&&e.timeMode!=='exact'?'시간 미정':`${p(dt.getUTCHours())}:${p(dt.getUTCMinutes())}`;
+    const state=e.released?'released':e.past?'awaiting':'upcoming';
+    const status=e.released?'발표 완료':e.past?(e.type==='event'?'일정 경과':'결과 미수신'):'발표 예정';
+    const impact=e.level===3?'high':e.level===2?'medium':'low';
+    const previous=calendarHasValue(e.revisedPrevious)?e.revisedPrevious:e.previous;
+    const values=[];
+    if(e.released) values.push(`<span class="cal-actual">실제 ${escHtml(e.actual)}</span>`);
+    if(calendarHasValue(e.forecast)) values.push(`<span class="cal-forecast">예상 ${escHtml(e.forecast)}</span>`);
+    if(calendarHasValue(previous)) values.push(`<span class="cal-previous">이전 ${escHtml(previous)}${calendarHasValue(e.revisedPrevious)?' (수정)':''}</span>`);
+    const url=calendarSourceUrl(e.link||(_calSource==='Forex Factory'?'https://www.forexfactory.com/calendar':CAL_ORIGINAL));
+    return `<a class="cal-row ${state}" href="${escHtml(url)}" target="_blank" rel="noopener noreferrer">
+      <span class="cal-date">${day} ${clock}</span>
+      <span class="cal-ctry">${CAL_LABELS[e.country]}</span>
+      <span class="cal-impact ${impact}" title="중요도 ${e.level}/3">${'★'.repeat(e.level)+'☆'.repeat(3-e.level)}</span>
+      <span class="cal-event" title="${escHtml(e.title)}">${escHtml(calendarTitle(e.title))} <span class="cal-status">${status} ↗</span></span>
+      <span class="cal-vals">${values.join(' · ')}</span>
     </a>`;
   }).join('');
 }
@@ -1196,4 +1470,4 @@ setInterval(loadAll,     60000);   // 코인·공포탐욕: 1분
 setInterval(loadMetrics, 120000);  // 지수·환율·원자재·크립토지표: 2분
 setInterval(loadKRStocks,180000);  // 국내주식: 3분
 setInterval(loadNews,    180000);  // 뉴스: 3분
-// 경제 캘린더는 공급원 권장 주기에 맞춰 loadCalendar 내부에서 재예약.
+// 경제 캘린더는 loadCalendar 내부에서 5분 단위로 갱신.

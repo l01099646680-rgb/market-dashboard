@@ -261,3 +261,5 @@
 #news>.data-status{grid-column:1/-1}
 .calendar-links{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;break-inside:avoid;column-span:all}
 #calendar>.data-status{column-span:all}
+.cal-filters{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 10px}
+#calendar>.loading{column-span:all}
