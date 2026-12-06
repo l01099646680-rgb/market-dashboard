@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ko" data-marketdesk-shell="20261207-mobile-snapshot">
+<html lang="ko" data-marketdesk-shell="20261207-auto-market-quotes">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -878,14 +878,17 @@ function parseMarketSnapshot(snapshot){
   const data=parseNaverMetrics(snapshot.data);
   return data?{at,data}:null;
 }
-async function loadMarketSnapshot(){
+const MARKET_SNAPSHOT_URL='https://raw.githubusercontent.com/l01099646680-rgb/market-dashboard/market-data/market-quotes.json';
+async function loadMarketSnapshot(url){
   try{
-    const url=new URL('./market-quotes.json',location.href).href;
     const snapshot=await fetchParsedFast(url,async r=>parseMarketSnapshot(await r.json()),{directOnly:true,timeout:3200});
     let changed=false;
     for(const [sym,q] of Object.entries(snapshot.data)){
       const existing=_metricCache[sym];
-      if(existing&&(receivedThisRound(sym)||(existing.asOf??0)>=q.asOf)) continue;
+      if(existing){
+        if(receivedThisRound(sym)||existing.asOf>q.asOf) continue;
+        if(existing.asOf===q.asOf&&(!existing.saved||existing.at>=snapshot.at)) continue;
+      }
       _metricCache[sym]={...q,at:snapshot.at,saved:true,label:q.label==='장 마감'?q.label:'저장 시세'};
       changed=true;
     }
@@ -1067,7 +1070,8 @@ async function loadMetrics(){
   try{
     const core=loadCoreMetrics();
     const stocks=mobileMarket?new Promise(resolve=>setTimeout(resolve,2000)).then(loadStockMetrics):loadStockMetrics();
-    await Promise.allSettled([core,stocks,loadMarketSnapshot()]);
+    const bundledSnapshot=new URL('./market-quotes.json',location.href).href;
+    await Promise.allSettled([core,stocks,loadMarketSnapshot(bundledSnapshot),loadMarketSnapshot(MARKET_SNAPSHOT_URL)]);
   }finally{
     _metricsLoading=false;
     renderMarketMetrics();

@@ -1,0 +1,61 @@
+name: Refresh saved market quotes
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/market-quotes.yml']
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: market-quote-snapshot
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch and validate the 10 quotes
+        run: |
+          source_url='https://stock.naver.com/api/securityService/integration/v1/indicators?includeBreadth=false&includeTrend=false&domesticIndexCodes=KOSPI%2CKOSDAQ&foreignIndexCodes=.IXIC%2C.INX%2C.VIX&bondCodes=US10YT%3DRR%2CUS2YT%3DRR&commodityCodes=GCcv1%2CSIcv1%2CCLcv1'
+          date_stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          curl --fail --silent --show-error --max-time 15 "$source_url" |
+            jq -ce --arg stamp "$date_stamp" '
+              {
+                domesticIndex: (.domesticIndex | {KOSPI,KOSDAQ}),
+                foreignIndex: (.foreignIndex | {".IXIC",".INX",".VIX"}),
+                governmentBond: (.governmentBond | {"US10YT=RR","US2YT=RR"}),
+                commodity: (.commodity | {GCcv1,SIcv1,CLcv1})
+              }
+              | map_values(map_values({price: (.price | {currentPrice,currentYield,changeRate,yieldChangeRate,localTradedAt,priceDataType,marketState})}))
+              | select(all(.[] | .[] | .price;
+                  ((.currentYield // .currentPrice | tostring | gsub(",";"") | tonumber?) // 0) > 0
+                  and ((.localTradedAt // "") | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T"))))
+              | {retrievedAt:$stamp,data:.}' > "$RUNNER_TEMP/market-quotes.json"
+
+      - name: Publish the changed quote file to market-data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          data_branch=market-data
+          contents_api="repos/$GITHUB_REPOSITORY/contents"
+          prior_sha=$(gh api --method GET "$contents_api" -f ref="$data_branch" --jq '.[] | select(.name == "market-quotes.json") | .sha')
+          if [[ -n "$prior_sha" ]]; then
+            gh api --method GET "$contents_api/market-quotes.json" -f ref="$data_branch" --jq .content |
+              base64 --decode > "$RUNNER_TEMP/previous-quotes.json"
+            if cmp -s <(jq -cS .data "$RUNNER_TEMP/previous-quotes.json") <(jq -cS .data "$RUNNER_TEMP/market-quotes.json"); then
+              exit 0
+            fi
+          fi
+
+          jq -n --arg branch "$data_branch" --arg sha "$prior_sha" --arg content "$(base64 -w0 "$RUNNER_TEMP/market-quotes.json")" '
+            {branch:$branch,message:"Refresh saved market quotes",content:$content}
+            + (if $sha == "" then {} else {sha:$sha} end)
+          ' | gh api --method PUT "$contents_api/market-quotes.json" --input - --jq '.commit.sha'
