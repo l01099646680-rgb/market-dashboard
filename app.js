@@ -267,26 +267,45 @@ function PROXIES(){
 }
 
 /* ---------- 코인 가격 ---------- */
+const PRIMARY_COINS=[
+  {id:'bitcoin',symbol:'btc',name:'Bitcoin'},
+  {id:'ethereum',symbol:'eth',name:'Ethereum'},
+  {id:'solana',symbol:'sol',name:'Solana'},
+  {id:'ripple',symbol:'xrp',name:'XRP'},
+  {id:'binancecoin',symbol:'bnb',name:'BNB'},
+];
+function renderPrimaryCoins(quotes=new Map(),status=''){
+  const rows=PRIMARY_COINS.map(coin=>{
+    const quote=quotes.get(coin.id);
+    const ch=quote?.price_change_percentage_24h;
+    const change=Number.isFinite(ch)?`<span class="chg ${chgClass(ch)}">${arrow(ch)} ${chgStr(ch)}</span>`:'';
+    return `<button class="row chart-trigger" ${chartAttrs(coinTv(coin.symbol),coin.name)}>
+      <span class="name">${coin.symbol.toUpperCase()}<small>${coin.name}</small></span>
+      <span class="val"><span class="price">${quote?'$'+fmtPrice(quote.current_price):'—'}</span>${change}</span>
+    </button>`;
+  }).join('');
+  renderChartRows($('crypto'),status+rows);
+}
 async function loadCrypto(){
+  if(!_tickerCrypto.length) renderPrimaryCoins(new Map(),dataStatus('코인 시세 요청 중…'));
   try{
-    const ids='bitcoin,ethereum,solana,ripple,binancecoin';
+    const ids=PRIMARY_COINS.map(coin=>coin.id).join(',');
     const url=`https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=${ids}&price_change_percentage=24h`;
-    const d=await fetchJsonFast(url, v=>Array.isArray(v)&&v.length>0);
-    const order={bitcoin:0,ethereum:1,solana:2,ripple:3,binancecoin:4};
-    d.sort((a,b)=>order[a.id]-order[b.id]);
-    _tickerCrypto=d.map(c=>({name:c.symbol.toUpperCase(), price:'$'+fmtPrice(c.current_price), ch:c.price_change_percentage_24h||0}));
+    const data=await fetchJsonFast(url, d=>Array.isArray(d)&&d.length>0);
+    const quotes=new Map(data.filter(c=>Number.isFinite(c?.current_price)).map(c=>[c.id,c]));
+    const ticker=[];
+    for(const coin of PRIMARY_COINS){
+      const quote=quotes.get(coin.id);
+      if(quote) ticker.push({name:coin.symbol.toUpperCase(),price:'$'+fmtPrice(quote.current_price),ch:quote.price_change_percentage_24h});
+    }
+    if(!ticker.length) throw new Error('No primary coin quotes received');
+    _tickerCrypto=ticker;
     updateTicker();
-    renderChartRows($('crypto'),d.map(c=>{
-      const ch=c.price_change_percentage_24h||0;
-      return `<button class="row chart-trigger" ${chartAttrs(coinTv(c.symbol),c.name)}>
-        <span class="name">${escHtml(c.symbol.toUpperCase())}<small>${escHtml(c.name)}</small></span>
-        <span class="val">
-          <span class="price">$${fmtPrice(c.current_price)}</span>
-          <span class="chg ${chgClass(ch)}">${arrow(ch)} ${chgStr(ch)}</span>
-        </span>
-      </button>`;
-    }).join(''));
-  }catch(e){ if(!_tickerCrypto.length) $('crypto').innerHTML='<div class="err">코인 데이터를 불러오지 못했어요. 잠시 후 새로고침.</div>'; else if(!$('crypto').querySelector('.data-status')) $('crypto').insertAdjacentHTML('afterbegin',dataStatus('연결 지연 · 이전 코인 시세',true)); }
+    renderPrimaryCoins(quotes);
+  }catch(e){
+    if(!_tickerCrypto.length) renderPrimaryCoins(new Map(),dataStatus('코인 시세 연결 지연',true));
+    else if(!$('crypto').querySelector('.data-status')) $('crypto').insertAdjacentHTML('afterbegin',dataStatus('연결 지연 · 이전 코인 시세',true));
+  }
 }
 
 /* ---------- 코인 급등락: 시총 상위 250 + 실거래 가능성 필터 ---------- */
