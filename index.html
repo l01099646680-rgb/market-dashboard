@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ko" data-marketdesk-shell="20261207-mobile-quotes">
+<html lang="ko" data-marketdesk-shell="20261207-mobile-snapshot">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -872,6 +872,29 @@ function fetchFxMetrics(){
   for(const code of Object.keys(FX_METRICS)) params.append('symbols',code);
   return fetchMarketSource('https://biquote.io/api/latest',params,parseFxMetrics,{directOnly:true,timeout:4200});
 }
+function parseMarketSnapshot(snapshot){
+  const at=Date.parse(snapshot?.retrievedAt);
+  if(!Number.isFinite(at)||Date.now()-at>QUOTE_MAX_AGE||at>Date.now()+60000) return null;
+  const data=parseNaverMetrics(snapshot.data);
+  return data?{at,data}:null;
+}
+async function loadMarketSnapshot(){
+  try{
+    const url=new URL('./market-quotes.json',location.href).href;
+    const snapshot=await fetchParsedFast(url,async r=>parseMarketSnapshot(await r.json()),{directOnly:true,timeout:3200});
+    let changed=false;
+    for(const [sym,q] of Object.entries(snapshot.data)){
+      const existing=_metricCache[sym];
+      if(existing&&(receivedThisRound(sym)||(existing.asOf??0)>=q.asOf)) continue;
+      _metricCache[sym]={...q,at:snapshot.at,saved:true,label:q.label==='장 마감'?q.label:'저장 시세'};
+      changed=true;
+    }
+    if(changed){
+      writeTimed(MARKET_CACHE_KEY,_metricCache);
+      renderMarketMetrics();
+    }
+  }catch(e){}
+}
 function yahooQuote(price,previous,percent){
   if(!Number.isFinite(price)||price<=0) return null;
   const ch=Number.isFinite(previous)&&previous>0?(price-previous)/previous*100:(Number.isFinite(percent)?percent:null);
@@ -955,6 +978,8 @@ function metricStatus(symbols){
   const fresh=quotes.filter(q=>_metricRoundStart&&q.at>=_metricRoundStart).length;
   const newest=quotes.length?Math.max(...quotes.map(q=>q.at)):0;
   const count=quotes.length;
+  if(count===symbols.length&&quotes.every(q=>q.saved))
+    return dataStatus('저장 시세 · 기준 '+receivedAt(Math.max(...quotes.map(q=>q.asOf))),true);
   if(fresh===symbols.length) return dataStatus('수신 '+receivedAt(newest));
   if(count){
     const state=_metricsLoading?'갱신 중':'일부 연결 지연';
@@ -969,6 +994,7 @@ function mergeQuotes(map){
   let n=0;
   for(const [sym,q] of Object.entries(map)){
     if(allowed.has(sym)&&validMarketQuote(q)){
+      if(_metricCache[sym]?.saved&&Number.isFinite(q.asOf)&&q.asOf<_metricCache[sym].asOf) continue;
       _metricCache[sym]={...q,at:now}; n++;
     }
   }
@@ -1041,7 +1067,7 @@ async function loadMetrics(){
   try{
     const core=loadCoreMetrics();
     const stocks=mobileMarket?new Promise(resolve=>setTimeout(resolve,2000)).then(loadStockMetrics):loadStockMetrics();
-    await Promise.allSettled([core,stocks]);
+    await Promise.allSettled([core,stocks,loadMarketSnapshot()]);
   }finally{
     _metricsLoading=false;
     renderMarketMetrics();

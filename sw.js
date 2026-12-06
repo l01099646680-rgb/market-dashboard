@@ -2,11 +2,12 @@
 
 const scope = self.registration.scope;
 const cachePrefix = "pwa-shell:" + scope + ":";
-const cacheName = cachePrefix + "v4";
+const cacheName = cachePrefix + "v5";
 const entry = new URL("./", scope).href;
 const index = new URL("index.html", scope).href;
 const optionalFiles = new Map([
   ["manifest.webmanifest", "json"],
+  ["market-quotes.json", "json"],
   ["icon-192.png", "image/png"],
   ["icon-512.png", "image/png"],
   ["icon-maskable-512.png", "image/png"],
