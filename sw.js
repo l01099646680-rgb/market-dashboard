@@ -2,7 +2,7 @@
 
 const scope = self.registration.scope;
 const cachePrefix = "pwa-shell:" + scope + ":";
-const cacheName = cachePrefix + "v8";
+const cacheName = cachePrefix + "v9";
 const entry = new URL("./", scope).href;
 const index = new URL("index.html", scope).href;
 const optionalFiles = new Map([

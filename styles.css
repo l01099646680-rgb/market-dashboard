@@ -292,3 +292,47 @@
 #calendar>.data-status{column-span:all}
 .cal-filters{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 10px}
 #calendar>.loading{column-span:all}
+
+.native-market-chart{
+  width:100%;margin:10px 0 18px;background:#0b1625;
+  scroll-margin-top:116px;border-color:#324966;
+}
+.native-market-chart [hidden]{display:none!important}
+.chart-workspace-head,.chart-toolbar{
+  display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:10px 14px;
+}
+.chart-workspace-head{border-bottom:1px solid #1c3048}
+.chart-identity{display:flex;align-items:baseline;gap:10px;min-width:0}
+.chart-identity h3{margin:0;font-size:17px;font-weight:700;overflow-wrap:anywhere}
+.chart-move{font:600 12px var(--mono);white-space:nowrap}
+.chart-toolbar{padding-top:9px;padding-bottom:8px}
+.chart-toolbar [role=group]{display:flex;flex-wrap:wrap;gap:4px}
+.chart-toolbar button,.chart-reference{
+  border:1px solid #263d58;border-radius:7px;min-height:34px;padding:3px 10px;
+  background:#101f32;color:#b7c7dc;font-family:inherit;font-size:12px;font-weight:600;cursor:pointer;
+}
+.chart-toolbar button[aria-pressed=true]{background:#6aa6ff;border-color:#6aa6ff;color:#071522}
+.chart-toolbar button:disabled{opacity:.4;cursor:default}
+.chart-toolbar button:focus-visible,.chart-reference:focus-visible,.market-canvas:focus-visible{
+  outline:2px solid var(--blue);outline-offset:-2px
+}
+.chart-point{
+  display:flex;flex-wrap:wrap;align-items:center;gap:3px 14px;min-height:28px;
+  padding:2px 15px;color:#9ab0c9;font-size:11px;
+}
+.chart-point b{font:600 11px var(--mono);color:#e0edfb}
+.chart-point-date{color:#c9dcf4;font-weight:700}
+.market-canvas{display:block;width:100%;height:clamp(310px,46vh,460px);touch-action:pan-y;cursor:crosshair}
+.chart-state{min-height:150px;padding:20px;display:grid;place-content:center;color:#a2b8d2;font-size:13px;text-align:center}
+.chart-reference{margin:0 14px 14px}
+.native-market-chart .inline-chart-source{padding:6px 14px 10px;border-top:1px solid #182b43}
+.native-market-chart .inline-chart-view:not([hidden]){min-height:180px}
+@media(max-width:700px){
+  .native-market-chart{margin:8px 0 12px}
+  .chart-workspace-head,.chart-toolbar{padding:8px}
+  .chart-identity h3{font-size:14px}
+  .chart-toolbar button{padding:3px 8px;min-height:36px;font-size:11px}
+  .chart-point{padding:2px 8px;gap:3px 8px}
+  .market-canvas{height:clamp(240px,43svh,340px)}
+}
